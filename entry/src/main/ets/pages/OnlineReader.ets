@@ -14,6 +14,11 @@ class OnlineReaderParams {
 @Component
 struct OnlineReader {
   @StorageLink('systemDarkMode') private systemDarkMode: boolean = false;
+  @StorageLink('readerTint') private tint:number=0
+  private accent():ResourceColor{
+    const colors:ResourceColor[]=[$r('sys.color.brand'),'#64748B','#2972C6','#7952BA','#C04F75','#B85C37']
+    return colors[this.tint]
+  }
   @State private webSrc: string = 'about:blank';
   @State private currentUrl: string = '';
   @State private bookTitle: string = '在线阅读';
@@ -405,6 +410,7 @@ struct OnlineReader {
     this.loadChapter(this.previousUrl, -1);
   }
 
+  private userScrolled:boolean=false
   private nextPage(): void {
     this.setControlsVisible(false);
     if (this.readMode === 0 && this.pageIndex + 1 < this.pages.length) {
@@ -454,7 +460,7 @@ struct OnlineReader {
           .padding({ left: 28, right: 28 })
         Button('返回浏览器')
           .fontColor($r('app.color.ui_text_on_accent'))
-          .backgroundColor($r('app.color.ui_browser_accent'))
+          .backgroundColor(this.accent())
           .onClick((): void => this.getUIContext().getRouter().back())
       }
       .width('100%')
@@ -505,7 +511,8 @@ struct OnlineReader {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Off)
-      .onDidScroll((): void => this.setControlsVisible(false))
+      .onDidScroll((x:number,y:number): void => { if(y>0)this.userScrolled=true;this.setControlsVisible(false) })
+      .onReachEnd(()=>{ if(this.userScrolled && !this.loading){this.userScrolled=false;this.nextPage()} })
       .onTouch((event: TouchEvent): void => this.handleReaderTouch(event))
     } else {
       Column() {
@@ -561,7 +568,7 @@ struct OnlineReader {
             Blank()
             Text('完成')
               .fontSize(16)
-              .fontColor($r('app.color.ui_text_accent'))
+              .fontColor(this.accent())
               .onClick((): void => this.closeSettings())
           }
           .width('100%')

@@ -506,7 +506,19 @@ export class WebDavSyncService {
     const root = `${this.context.cacheDir}/sync-${WebDavSyncService.uuid()}`;
     LibraryStore.ensureDirectory(root);
     const meta = new ArchiveMeta();
+    if(book.coverPath && book.coverPath.startsWith(this.context.filesDir+'/') && !book.coverPath.includes('/../') && fs.accessSync(book.coverPath)){
+      LibraryStore.ensureDirectory(root+'/payload/cover')
+      meta.cover='payload/cover/cover.jpg'
+      fs.copyFileSync(book.coverPath,root+'/'+meta.cover)
+    }
     const chapters = LibraryStore.loadChapters(book);
+    if(!chapters.length)throw new Error('没有可同步的章节')
+    if(book.originalFilePath.startsWith(this.context.filesDir+'/novelreader/books/') &&
+       !book.originalFilePath.includes('..') && fs.accessSync(book.originalFilePath)){
+      LibraryStore.ensureDirectory(root+'/payload/original')
+      meta.original='payload/original/book.'+(book.fileType==='epub'?'epub':'txt')
+      fs.copyFileSync(book.originalFilePath,root+'/'+meta.original)
+    }
     chapters.forEach((chapter: ChapterRecord, index: number): void => {
       const directory = `${root}/payload/chapters/${index.toString().padStart(5, '0')}`;
       LibraryStore.ensureDirectory(directory);
@@ -521,7 +533,8 @@ export class WebDavSyncService {
     this.writeText(`${root}/book.json`, JSON.stringify(meta));
     const zipPath = `${this.context.cacheDir}/book-${WebDavSyncService.uuid()}.zip`;
     const options: zlib.Options = {};
-    await zlib.compressFile(root, zipPath, options);
+    // Both mobile peers look up book.json at the ZIP root, not in a cache directory.
+    await zlib.compressFiles([root+'/book.json',root+'/payload'],zipPath,options);
     this.deleteRecursively(root);
     const output = new ArchiveResult();
     output.path = zipPath;
@@ -565,12 +578,25 @@ export class WebDavSyncService {
     const chapters = new Array<ChapterRecord>();
     meta.chapters.sort((left: ArchiveChapterMeta, right: ArchiveChapterMeta): number => left.index - right.index)
       .forEach((item: ArchiveChapterMeta): void => {
+        if(!item.path || item.path.includes('..') || !item.path.startsWith('payload/'))throw new Error('章节路径无效')
         const path = `${archiveRoot}${item.path}`;
         if (!fs.accessSync(path)) {
           throw new Error('同步书籍包章节缺失');
         }
         chapters.push(new ChapterRecord(item.title, fs.readTextSync(path)));
       });
+    if(!chapters.length)throw new Error('云端书籍缺少正文，已保留原书')
+    if(meta.original && /^payload\/original\/[^/]+$/.test(meta.original) && !meta.original.includes('..') && fs.accessSync(archiveRoot+meta.original)){
+      const original=LibraryStore.bookDirectory(this.context,book.id)+'/original.'+(remote.fileType==='epub'?'epub':'txt')
+      fs.copyFileSync(archiveRoot+meta.original,original)
+      book.originalFilePath=original
+    }
+    if(meta.cover && /^payload\/cover\/[^/]+$/.test(meta.cover) && !meta.cover.includes('..') &&
+      fs.accessSync(archiveRoot+meta.cover) && fs.statSync(archiveRoot+meta.cover).size<12582912){
+      const cover=LibraryStore.bookDirectory(this.context,book.id)+'/cover.jpg'
+      fs.copyFileSync(archiveRoot+meta.cover,cover)
+      book.coverPath=cover
+    }
     LibraryStore.saveChapters(book.chapterFilePath, chapters);
     book.totalChapters = chapters.length;
     book.syncContentHash = remote.contentHash;

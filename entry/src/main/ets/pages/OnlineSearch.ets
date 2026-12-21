@@ -1,3 +1,6 @@
+import { Fanqie } from '../data/Fanqie'
+import { BrowserPane } from './Browser'
+import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { OnlineDownloadManager } from '../data/OnlineDownloadManager';
@@ -5,9 +8,40 @@ import { OnlineBookService, OnlineDownloadCancelToken } from '../data/OnlineBook
 import { OnlineSearchGrouper } from '../data/OnlineSearchGrouper';
 import { OnlineBookGroup, OnlineBookResult, OnlineSourceInfo } from '../model/Models';
 
-@Entry
 @Component
-struct OnlineSearch {
+export struct OnlineSearch {
+  @Link @Watch('consume') request:string
+  @State private history:string[]=[]
+  @State private web:boolean=false
+  @State private webUrl:string=''
+  @State private sourceSheet:boolean=false
+  @State private downloads:boolean=false
+  @State private pick:boolean=false
+  @State private searched:boolean=false
+  private db?:preferences.Preferences
+  private consume():void{
+    if(!this.request || !this.sources.length)return
+    this.stopSearch()
+    this.query=this.request
+    this.request=''
+    this.web=false
+    this.submit()
+  }
+  private switchMode(web:boolean):void{
+    this.getUIContext().animateTo({duration:270,curve:Curve.Friction},()=>{this.web=web})
+  }
+  private clear():void{
+    this.stopSearch()
+    this.searched=false
+    this.groups=[]
+    this.query=''
+    this.selectedGroupIndex=-1
+  }
+  @StorageLink('readerTint') private tint:number=0
+  private accent():ResourceColor{
+    const colors:ResourceColor[]=[$r('sys.color.brand'),'#64748B','#2972C6','#7952BA','#C04F75','#B85C37']
+    return colors[this.tint]
+  }
   @State private mode: string = 'keyword';
   @State private format: string = 'txt';
   @State private query: string = '';
@@ -32,11 +66,14 @@ struct OnlineSearch {
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.service = new OnlineBookService(context);
-    this.loadSources();
+    this.db=preferences.getPreferencesSync(context,{name:'discovery'})
+    this.history=this.db.getSync('history',[]) as string[]
+    this.loadSources().then(()=>this.consume())
   }
 
   aboutToDisappear(): void {
     this.stopSearch();
+    this.previewToken?.cancel()
   }
 
   private stopSearch(): void {
@@ -48,11 +85,25 @@ struct OnlineSearch {
     this.statusText = this.groups.length > 0 ? `已停止搜索，保留 ${this.groups.length} 本书的结果` : '已停止搜索，可重新搜索';
   }
 
+  @StorageLink('fanqieRevision') @Watch('refreshFanqie') private fanqieRevision:number=0
+  private async refreshFanqie():Promise<void>{
+    if (!this.service) return
+    this.stopSearch()
+    this.sources = await this.service.getSources()
+    this.toggleSource('fanqie', Fanqie.load().search)
+    this.db?.putSync('selection',this.selectedSourceIds)
+    this.db?.flush()
+  }
+
   private async loadSources(): Promise<void> {
     try {
       this.sources = await this.service!.getSources();
-      this.selectedSourceIds = this.sources.filter((source: OnlineSourceInfo): boolean => source.enabled)
+      this.selectedSourceIds = this.sources.filter((source: OnlineSourceInfo): boolean => source.enabled && source.searchable)
         .map((source: OnlineSourceInfo): string => source.id);
+      if(this.db?.hasSync('selection')){
+        const ids=this.db.getSync('selection',[]) as string[]
+        this.selectedSourceIds=this.selectedSourceIds.filter((id:string)=>ids.includes(id))
+      }
     } catch (error) {
       this.statusText = `读取书源失败：${String(error)}`;
     }
@@ -76,19 +127,24 @@ struct OnlineSearch {
       promptAction.showToast({ message: this.mode === 'keyword' ? '请输入书名或作者' : '请输入书籍详情页网址' });
       return;
     }
-    if (this.selectedSourceIds.length === 0) {
+    this.mode=/^https?:\/\//i.test(value)?'url':'keyword'
+    if (this.mode==='keyword' && this.selectedSourceIds.length === 0) {
       promptAction.showToast({ message: '请至少选择一个书源' });
       return;
     }
     if (this.mode === 'url') {
       try {
-        const result = await this.service!.resultForUrl(value, this.selectedSourceIds);
-        this.beginDownload(result);
+        const result = await this.service!.resultForUrl(value, this.sources.filter((s:OnlineSourceInfo)=>s.enabled).map((s:OnlineSourceInfo)=>s.id));
+        this.preview(result);
       } catch (error) {
-        this.statusText = String(error);
+        promptAction.showToast({message:String(error)});
       }
       return;
     }
+    this.history=[value].concat(this.history.filter((v:string)=>v!==value)).slice(0,12)
+    this.db?.putSync('history',this.history)
+    this.db?.flush()
+    this.searched=true
     this.busy = true;
     const ticket = ++this.searchTicket;
     const token = new OnlineDownloadCancelToken('搜索已取消');
@@ -123,6 +179,52 @@ struct OnlineSearch {
         group.title === selected.title && group.author === selected.author);
   }
 
+  @State private previewing:boolean=false
+  @State private headings:string[]=[]
+  @State private candidate:OnlineBookResult=new OnlineBookResult()
+  @State private previewMessage:string=''
+  private previewToken?:OnlineDownloadCancelToken
+  private async preview(result:OnlineBookResult):Promise<void>{
+    this.previewToken?.cancel()
+    const token=new OnlineDownloadCancelToken()
+    this.previewToken=token
+    this.candidate=result
+    this.headings=[]
+    this.previewMessage='正在读取目录…'
+    this.previewing=true
+    this.pick=true
+    try{
+      const names=await this.service!.preview(result,token)
+      if(!token.cancelled){
+        if(result.sourceId==='fanqie') this.candidate.bookName=result.bookName
+        this.headings=names
+        this.previewMessage=names.length?'共 '+names.length+' 章 · '+names[names.length-1]:'此书源暂时没有目录'
+      }
+    }catch(_){if(!token.cancelled)this.previewMessage='无法读取目录，请重试或切换书源'}
+  }
+  @Builder
+  private directory(){
+    Column({space:14}){
+      Text(this.candidate.bookName).fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
+      Text(this.candidate.sourceName+' · '+this.previewMessage).fontSize(14).fontColor($r('app.color.ui_text_secondary'))
+      List(){
+        ForEach(this.headings,(heading:string,index:number)=>{
+          ListItem(){Text(heading).fontSize(15).fontColor($r('app.color.ui_text_primary')).padding(12).maxLines(2)}
+        },(h:string,i:number)=>i+':'+h)
+      }.layoutWeight(1).width('100%').scrollBar(BarState.On).scrollBarWidth(7)
+      if(this.candidate.sourceId==='fanqie' && !Fanqie.load().endpoint){
+        Text('仅预览目录。下载请先到「我的 → 番茄小说」配置正文接口。')
+          .fontSize(14).fontColor($r('app.color.ui_text_secondary'))
+      } else {
+      Row({space:8}){this.FormatSegment('TXT','txt');this.FormatSegment('EPUB','epub')}.width('100%')
+      Button(this.headings.length?'下载或追加章节 · '+this.format.toUpperCase():'重新读取目录')
+        .backgroundColor(this.accent()).width('100%').onClick(()=>{
+          if(this.headings.length){this.pick=false;this.beginDownload(this.candidate)}
+          else this.preview(this.candidate)
+        })
+      }
+    }.padding(22).width('100%').height('100%')
+  }
   private beginDownload(result: OnlineBookResult): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const started = OnlineDownloadManager.shared().start(context, result, this.format);
@@ -141,35 +243,15 @@ struct OnlineSearch {
 
   private openBrowser(initialUrl: string = ''): void {
     const value = initialUrl.length > 0 ? initialUrl : this.query.trim();
-    this.getUIContext().getRouter().pushUrl({
-      url: 'pages/Browser',
-      params: { initialUrl: value }
-    });
+    this.sourceSheet=false
+    this.webUrl=value
+    this.switchMode(true)
   }
 
   private readDownloadingBook(): void {
     if (this.readableBookId.length === 0) return;
     AppStorage.setOrCreate<string>('openLocalBookId', this.readableBookId);
-    this.getUIContext().getRouter().back();
-  }
-
-  @Builder
-  private ModeSegment(label: string, value: string) {
-    Button(label)
-      .height(38)
-      .layoutWeight(1)
-      .fontSize(14)
-      .fontWeight(this.mode === value ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(this.mode === value ? $r('app.color.ui_text_on_accent') : $r('app.color.ui_text_primary'))
-      .backgroundColor(this.mode === value ? $r('app.color.ui_browser_accent') : $r('app.color.ui_surface_button'))
-      .borderRadius(10)
-      .scale({ x: this.mode === value ? 1 : 0.98, y: this.mode === value ? 1 : 0.98 })
-      .animation({ duration: 160, curve: Curve.EaseOut })
-      .onClick((): void => {
-        if (this.mode !== value) {
-          this.mode = value;
-        }
-      })
+    this.downloads=false
   }
 
   @Builder
@@ -180,7 +262,7 @@ struct OnlineSearch {
       .fontSize(14)
       .fontWeight(this.format === value ? FontWeight.Medium : FontWeight.Normal)
       .fontColor(this.format === value ? $r('app.color.ui_text_on_accent') : $r('app.color.ui_text_primary'))
-      .backgroundColor(this.format === value ? $r('app.color.ui_browser_accent') : $r('app.color.ui_surface_button'))
+      .backgroundColor(this.format === value ? this.accent() : $r('app.color.ui_surface_button'))
       .borderRadius(10)
       .scale({ x: this.format === value ? 1 : 0.98, y: this.format === value ? 1 : 0.98 })
       .animation({ duration: 160, curve: Curve.EaseOut })
@@ -202,7 +284,7 @@ struct OnlineSearch {
               this.downloadStatus === 'cancelled' ? '下载已取消' : '下载失败')
             .fontSize(16)
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.downloadStatus === 'failed' ? $r('app.color.ui_text_error') : $r('app.color.ui_text_accent'))
+            .fontColor(this.downloadStatus === 'failed' ? $r('app.color.ui_text_error') : this.accent())
           Blank()
           if (this.downloadStatus === 'running') {
             Button('取消')
@@ -229,7 +311,7 @@ struct OnlineSearch {
             .width('100%')
             .height(42)
             .fontSize(14)
-            .backgroundColor($r('app.color.ui_browser_accent'))
+            .backgroundColor(this.accent())
             .fontColor($r('app.color.ui_text_on_accent'))
             .onClick((): void => this.readDownloadingBook())
         }
@@ -254,7 +336,7 @@ struct OnlineSearch {
           .maxLines(1)
         Text(`${group.versions.length} 个书源`)
           .fontSize(12)
-          .fontColor($r('app.color.ui_text_accent'))
+          .fontColor(this.accent())
           .backgroundColor($r('app.color.ui_surface_success'))
           .borderRadius(9)
           .padding({ left: 9, right: 9, top: 4, bottom: 4 })
@@ -273,130 +355,21 @@ struct OnlineSearch {
         .maxLines(1)
     }
     .width('100%')
-    .padding(15)
+    .padding({top:15,bottom:15,left:12,right:12})
+    .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({y:10})))
     .backgroundColor($r('app.color.ui_surface'))
     .borderRadius(14)
     .onClick((): void => {
+      this.pick=true
       this.selectedGroupIndex = this.groups.findIndex((item: OnlineBookGroup): boolean =>
         item.title === group.title && item.author === group.author);
     })
   }
 
   @Builder
-  private SourceDialog() {
-    if (this.selectedGroupIndex >= 0 && this.selectedGroupIndex < this.groups.length) {
-      Column() {
-        Blank()
-        Column({ space: 10 }) {
-          Row() {
-            Column({ space: 3 }) {
-              Text(this.groups[this.selectedGroupIndex].title)
-                .fontSize(20)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.ui_text_primary'))
-              Text(`选择下载书源 · ${this.format.toUpperCase()}`)
-                .fontSize(13)
-                .fontColor($r('app.color.ui_text_secondary'))
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            Button('关闭')
-              .height(34)
-              .fontSize(13)
-              .backgroundColor($r('app.color.ui_surface_button'))
-              .fontColor($r('app.color.ui_text_primary'))
-              .onClick((): void => { this.selectedGroupIndex = -1; })
-          }
-          .width('100%')
-          Scroll() {
-            Column({ space: 10 }) {
-          ForEach(this.groups[this.selectedGroupIndex].versions, (result: OnlineBookResult) => {
-            Button(`${result.sourceName}${result.author.length > 0 ? ` · ${result.author}` : ''}`)
-              .width('100%')
-              .height(48)
-              .fontSize(15)
-              .fontColor($r('app.color.ui_text_on_accent'))
-              .backgroundColor($r('app.color.ui_browser_accent'))
-              .borderRadius(12)
-              .onClick((): void => this.beginDownload(result))
-          }, (result: OnlineBookResult): string => `${result.sourceId}_${result.url}`)
-            }
-            .width('100%')
-          }
-          .height(Math.min(this.groups[this.selectedGroupIndex].versions.length * 58,
-            Math.max(100, this.viewportHeight * 0.65)))
-          .scrollBar(BarState.Auto)
-        }
-        .width('100%')
-        .padding(20)
-        .backgroundColor($r('app.color.ui_surface'))
-        .borderRadius({ topLeft: 24, topRight: 24 })
-        .constraintSize({ maxHeight: '85%' })
-        .safeAreaPadding({ bottom: 12 })
-      }
-      .width('100%')
-      .height('100%')
-      .backgroundColor('#66000000')
-    }
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column() {
-        Row() {
-          Button('‹')
-            .width(42)
-            .height(42)
-            .fontSize(30)
-            .fontColor($r('app.color.ui_text_primary'))
-            .backgroundColor(Color.Transparent)
-            .onClick((): void => this.getUIContext().getRouter().back())
-          Text('在线搜书')
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.ui_text_primary'))
-          Blank()
-          Button('浏览器')
-            .height(34)
-            .fontSize(13)
-            .fontColor($r('app.color.ui_text_on_accent'))
-            .backgroundColor($r('app.color.ui_browser_accent'))
-            .margin({ right: 8 })
-            .onClick((): void => this.openBrowser())
-          Text(`${this.selectedSourceIds.length}/${this.sources.length}`)
-            .fontSize(13)
-            .fontColor($r('app.color.ui_text_secondary'))
-        }
-        .width('100%')
-        .height(54)
-        .padding({ right: 16 })
-        .backgroundColor($r('app.color.ui_page_background'))
-
-        Scroll() {
-          Column({ space: 12 }) {
-            Row({ space: 8 }) {
-              this.ModeSegment('书名搜索', 'keyword')
-              this.ModeSegment('网址下载', 'url')
-            }
-            .width('100%')
-            Row({ space: 8 }) {
-              this.FormatSegment('TXT', 'txt')
-              this.FormatSegment('EPUB', 'epub')
-            }
-            .width('100%')
-            TextInput({
-              text: this.query,
-              placeholder: this.mode === 'keyword' ? '输入书名或作者' : '粘贴书籍详情页 URL'
-            })
-              .width('100%')
-              .height(50)
-              .fontColor($r('app.color.ui_text_primary'))
-              .placeholderColor($r('app.color.ui_text_muted'))
-              .caretColor($r('app.color.ui_text_accent'))
-              .backgroundColor($r('app.color.ui_surface'))
-              .borderRadius(12)
-              .onChange((value: string): void => { this.query = value; })
-
+  private sourcesPanel(){
+    Scroll(){
+      Column({space:12}){
             Row() {
               Text('使用书源')
                 .fontSize(17)
@@ -407,13 +380,13 @@ struct OnlineSearch {
                 .height(32)
                 .fontSize(13)
                 .backgroundColor($r('app.color.ui_surface_button'))
-                .fontColor($r('app.color.ui_text_accent'))
+                .fontColor(this.accent())
                 .onClick((): void => this.selectAllSearchable())
               Button('清空')
                 .height(32)
                 .fontSize(13)
                 .backgroundColor($r('app.color.ui_surface_button'))
-                .fontColor($r('app.color.ui_text_accent'))
+                .fontColor(this.accent())
                 .margin({ left: 6 })
                 .onClick((): void => { this.selectedSourceIds = new Array<string>(); })
             }
@@ -424,8 +397,8 @@ struct OnlineSearch {
                 Row({ space: 8 }) {
                   Checkbox({ name: source.id, group: 'onlineSources' })
                     .select(this.selectedSourceIds.indexOf(source.id) >= 0)
-                    .enabled(source.enabled && (this.mode === 'url' || source.searchable))
-                    .selectedColor('#476A58')
+                    .enabled(source.enabled && source.searchable)
+                    .selectedColor(this.accent())
                     .onChange((selected: boolean): void => this.toggleSource(source.id, selected))
                   Column({ space: 2 }) {
                     Text(`${source.name}${source.needProxy ? ' · 需代理' : ''}${!source.searchable ? ' · 仅网址' : ''}`)
@@ -441,7 +414,7 @@ struct OnlineSearch {
                   Button('打开')
                     .height(30)
                     .fontSize(12)
-                    .fontColor($r('app.color.ui_text_accent'))
+                    .fontColor(this.accent())
                     .backgroundColor($r('app.color.ui_surface_button'))
                     .enabled(source.enabled)
                     .onClick((): void => this.openBrowser(source.baseUrl))
@@ -455,46 +428,167 @@ struct OnlineSearch {
             .backgroundColor($r('app.color.ui_surface'))
             .borderRadius(14)
 
-            Button(this.busy ? '停止搜索' : this.mode === 'keyword' ? '开始搜索' : `使用 ${this.format.toUpperCase()} 下载`)
-              .width('100%')
-              .height(50)
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.ui_text_on_accent'))
-              .backgroundColor($r('app.color.ui_browser_accent'))
-              .onClick((): void => {
-                if (this.busy) this.stopSearch();
-                else this.submit();
-              })
-            Text(this.statusText)
-              .width('100%')
-              .fontSize(13)
-              .fontColor($r('app.color.ui_text_secondary'))
-            this.DownloadCard()
 
-            ForEach(this.groups, (group: OnlineBookGroup) => {
-              this.ResultCard(group)
-            }, (group: OnlineBookGroup): string => JSON.stringify([group.title, group.author]) +
-              JSON.stringify(group.versions.map((result: OnlineBookResult): string => `${result.sourceId}|${result.url}`)))
-          }
-          .width('100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 28 })
-        }
-        .layoutWeight(1)
-        .scrollBar(BarState.Auto)
-        .backgroundColor($r('app.color.ui_page_background'))
-      }
-      .width('100%')
-      .height('100%')
-      .backgroundColor($r('app.color.ui_page_background'))
-      .safeAreaPadding({ top: 8, bottom: 8 })
+      }.padding(20)
+    }.height('100%')
+  }
 
-      this.SourceDialog()
+  @Builder
+  private versions(){
+    if(this.previewing){this.directory()}
+    else if(this.selectedGroupIndex>=0 && this.selectedGroupIndex<this.groups.length){
+      Column({space:14}){
+        Text(this.groups[this.selectedGroupIndex].title).fontSize(21).fontWeight(FontWeight.Bold).maxLines(2)
+          .fontColor($r('app.color.ui_text_primary'))
+        Text('选择书源，预览目录').fontColor($r('app.color.ui_text_secondary')).fontSize(14)
+        List({space:8}){
+          ForEach(this.groups[this.selectedGroupIndex].versions,(r:OnlineBookResult)=>{
+            ListItem(){
+              Row(){
+                Column({space:5}){
+                  Text(r.sourceName).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ui_text_primary'))
+                  Text([r.author,r.latestChapter].filter((t:string)=>!!t).join(' · ')).fontSize(13).maxLines(1)
+                    .fontColor($r('app.color.ui_text_secondary'))
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Text('›').fontColor(this.accent()).fontSize(23)
+              }.padding(15).borderRadius(16).backgroundColor($r('app.color.ui_surface_button')).width('100%')
+                .onClick(()=>{this.preview(r)})
+            }
+          },(r:OnlineBookResult)=>r.sourceId+r.url)
+        }.layoutWeight(1)
+      }.width('100%').height('100%').padding(22)
     }
-    .width('100%')
-    .height('100%')
-    .onSizeChange((_oldSize: SizeOptions, newSize: SizeOptions): void => {
-      this.viewportHeight = Number(newSize.height);
-    })
+  }
+
+  @Builder
+  private tasks(){
+    Column({space:22}){
+      Text('下载管理').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
+      if(this.downloadStatus==='idle'){
+        Text('暂无下载任务').fontColor($r('app.color.ui_text_secondary'))
+      }else{this.DownloadCard()}
+    }.width('100%').padding(22)
+  }
+
+  @Builder
+  private start(){
+    Column({space:14}){
+      if(this.history.length){
+        Row(){
+          Text('最近搜索').fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
+          Blank()
+          Text('清空').fontColor(this.accent()).fontSize(13).onClick(()=>{
+            this.history=[]
+            this.db?.deleteSync('history')
+            this.db?.flush()
+          })
+        }.width('100%')
+        Scroll(){
+          Row({space:8}){
+            ForEach(this.history,(term:string)=>{
+              Button(term).height(34).fontSize(14).fontColor(this.accent()).backgroundColor($r('app.color.ui_surface_button'))
+                .onClick(()=>{this.query=term;this.submit()})
+            },(term:string)=>term)
+          }
+        }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start)
+      }
+      Text('从书源开始').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
+        .width('100%').margin({top:8})
+      ForEach(this.sources.filter((s:OnlineSourceInfo)=>this.selectedSourceIds.includes(s.id)).slice(0,4),(s:OnlineSourceInfo)=>{
+        Row({space:14}){
+          Text(s.name.slice(0,1)).fontWeight(FontWeight.Bold).fontSize(20).fontColor(this.accent()).width(42)
+            .height(46).textAlign(TextAlign.Center).backgroundColor($r('app.color.ui_surface_button')).borderRadius(9)
+          Column({space:5}){
+            Text(s.name).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
+            Text(s.baseUrl.split('/')[2]??s.baseUrl).fontSize(13).fontColor($r('app.color.ui_text_secondary'))
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Text('↗').fontColor($r('app.color.ui_text_muted')).fontSize(17)
+        }.width('100%').padding({top:3,bottom:3}).onClick(()=>this.openBrowser(s.baseUrl))
+      },(s:OnlineSourceInfo)=>s.id)
+      Text('直接粘贴详情页网址也能读取目录。请仅下载你有权使用的内容。')
+        .width('100%').fontSize(13).lineHeight(20).fontColor($r('app.color.ui_text_secondary'))
+    }.width('100%')
+  }
+
+  @Builder
+  private searchBody(){
+    Column({space:12}){
+      Row({space:8}){
+        SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19).fontColor([$r('app.color.ui_text_secondary')])
+        TextInput({text:this.query,placeholder:'书名、作者或详情页网址'}).fontSize(16).layoutWeight(1)
+          .fontColor($r('app.color.ui_text_primary')).placeholderColor($r('app.color.ui_text_muted'))
+          .caretColor(this.accent()).backgroundColor(Color.Transparent).padding(0).enterKeyType(EnterKeyType.Search)
+          .onChange((s:string)=>{if(!s)this.clear();else this.query=s})
+          .onSubmit(()=>{this.stopSearch();this.submit()})
+        if(this.query.length){
+          Text('×').width(26).fontSize(22).textAlign(TextAlign.Center).fontColor($r('app.color.ui_text_secondary')).onClick(()=>this.clear())
+        }
+        Button('→',{type:ButtonType.Circle}).width(36).height(36).fontSize(22).fontColor(Color.White)
+          .accessibilityText('搜索').backgroundColor(this.accent()).enabled(this.query.trim().length>0)
+          .onClick(()=>{this.stopSearch();this.submit()})
+      }.height(52).padding({left:16,right:8}).width('100%').backgroundColor($r('app.color.ui_surface')).borderRadius(26)
+      Row(){
+        Text('书源  '+this.selectedSourceIds.length).fontColor(this.accent()).fontSize(15).onClick(()=>this.sourceSheet=true)
+      .bindSheet($$this.sourceSheet,this.sourcesPanel(),{height:'80%',showClose:true,onDisappear:()=>{
+        this.db?.putSync('selection',this.selectedSourceIds)
+        this.db?.flush()
+      }})
+
+        Blank()
+        if(this.busy){
+          Text('停止').fontColor($r('app.color.ui_text_error')).onClick(()=>this.stopSearch())
+          Blank()
+        }
+        Text(this.downloadStatus==='running'?'下载中 '+this.downloadCompleted+'/'+this.downloadTotal:'下载管理')
+          .fontColor(this.accent()).fontSize(15).onClick(()=>this.downloads=true)
+      .bindSheet($$this.downloads,this.tasks(),{height:'52%',showClose:true})
+      }.width('100%').padding({left:6,right:6}).height(32)
+      if(this.searched){
+        Row({space:8}){
+          if(this.busy){LoadingProgress().width(18).height(18).color(this.accent())}
+          Text(this.statusText).layoutWeight(1).fontSize(12).maxLines(1).fontColor($r('app.color.ui_text_secondary'))
+          Text(this.groups.length+' 本').fontSize(13).fontColor(this.accent())
+        }.width('100%')
+      }
+      Scroll(){
+        Column({space:10}){
+          if(!this.searched){this.start()}
+          else if(!this.busy && !this.groups.length){
+            Text('没有匹配的书籍').fontColor($r('app.color.ui_text_secondary')).padding(32)
+          }else{
+            ForEach(this.groups,(g:OnlineBookGroup)=>{this.ResultCard(g)},(g:OnlineBookGroup)=>g.title+g.author+g.versions.length)
+          }
+        }.width('100%').padding({top:8,bottom:116})
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    }.width('100%').height('100%').padding({left:20,right:20})
+  }
+
+  build(){
+    Column({space:12}){
+      Text('发现').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary')).margin({top:10})
+      Stack({alignContent:Alignment.Start}){
+        Row().width('50%').height(34).borderRadius(17).backgroundColor($r('app.color.ui_surface'))
+          .translate({x:this.web?'100%':'0%'})
+        Row(){
+          ForEach(['在线搜书','网页浏览'],(title:string,i:number)=>{
+            Text(title).fontSize(15).fontWeight(this.web===(i===1)?FontWeight.Bold:FontWeight.Normal)
+              .fontColor($r('app.color.ui_text_primary')).textAlign(TextAlign.Center).height(36).layoutWeight(1)
+              .onClick(()=>this.switchMode(i===1))
+          })
+        }.width('100%')
+      }.padding(3).backgroundColor($r('app.color.ui_surface_button')).borderRadius(21).margin({left:20,right:20})
+      Stack(){
+        Column(){this.searchBody()}.hitTestBehavior(this.web?HitTestMode.None:HitTestMode.Default).accessibilityLevel(this.web?'no-hide-descendants':'auto')
+          .translate({x:this.web?-24:0}).opacity(this.web?0:1)
+        if(this.web){
+          BrowserPane({embedded:true,initial:this.webUrl,onExit:()=>this.switchMode(false)})
+            .padding({bottom:96}).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({x:30})))
+        }
+      }.layoutWeight(1).width('100%')
+    }.width('100%').height('100%').safeAreaPadding({top:8}).backgroundColor($r('app.color.ui_background'))
+      .bindSheet($$this.pick,this.versions(),{height:'80%',showClose:true,onDisappear:()=>{
+        this.previewToken?.cancel()
+        this.previewing=false
+      }})
   }
 }

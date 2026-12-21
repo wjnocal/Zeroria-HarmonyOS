@@ -4,8 +4,8 @@
 
 ## 仓库与版本
 
-- HarmonyOS 仓库：<https://github.com/wjnocal/NovelReader-HarmonyOS>
-- Android 参考项目：<https://github.com/wjnocal/NovelReader>
+- HarmonyOS 仓库：<https://github.com/wjnocal/Zeroria-HarmonyOS>
+- Android 参考项目：<https://github.com/wjnocal/Zeroria-Android>
 - 默认分支：`main`
 - 最近正式发布：`v1.2.5`，Release 名称为 `NovelReader HarmonyOS v1.2.5`
 - 应用版本：`1.2.5`，`versionCode 1020500`

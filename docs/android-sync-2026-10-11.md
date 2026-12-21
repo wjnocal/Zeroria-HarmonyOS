@@ -1,6 +1,6 @@
 # Android 3.300 功能同步记录
 
-对照仓库：[wjnocal/NovelReader](https://github.com/wjnocal/NovelReader)。
+对照仓库：[wjnocal/Zeroria-Android](https://github.com/wjnocal/Zeroria-Android)。
 
 - 上次适配基准：`7fb5f735dc6a2e2cb56d7d963d6dc2c6cfb3f3e1`。
 - 本次代码基准：`207bae23c4be58cea898bdf1d87fb38d761db3a7`，Android 版本 `3.300`。

@@ -29,6 +29,7 @@ export class OnlineDownloadState {
   }
 
   static applyMetadata(target: BookRecord, source: BookRecord): void {
+    target.origin = source.origin;
     target.fileType = source.fileType;
     target.originalFilePath = source.originalFilePath;
     target.chapterFilePath = source.chapterFilePath;

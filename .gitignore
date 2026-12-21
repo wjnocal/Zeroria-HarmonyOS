@@ -10,3 +10,10 @@
 /.clang-tidy
 **/.test
 /.appanalyzer
+/.sign/
+*.p12
+*.p7b
+*.cer
+*.csr
+*.hap
+*.app

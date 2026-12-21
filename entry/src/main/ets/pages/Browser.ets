@@ -9,6 +9,24 @@ class BrowserParams {
 @Entry
 @Component
 struct Browser {
+  private controller:webview.WebviewController = new webview.WebviewController()
+  onBackPress():boolean{
+    try{if(this.controller.accessBackward()){this.controller.backward();return true}}catch(_){}
+    return false
+  }
+  build() { Column() { BrowserPane({controller:this.controller}) } }
+}
+
+@Component
+export struct BrowserPane {
+  @Prop embedded:boolean=false
+  @Prop initial:string=''
+  onExit:()=>void=()=>{this.getUIContext().getRouter().back()}
+  @StorageLink('readerTint') private tint:number=0
+  private accent():ResourceColor{
+    const colors:ResourceColor[]=[$r('sys.color.brand'),'#64748B','#2972C6','#7952BA','#C04F75','#B85C37']
+    return colors[this.tint]
+  }
   @State private webSrc: string = 'https://www.bing.com/search?q=%E5%B0%8F%E8%AF%B4';
   @State private currentUrl: string = '';
   @State private address: string = '';
@@ -16,23 +34,17 @@ struct Browser {
   @State private progress: number = 0;
   @State private canGoBack: boolean = false;
   @State private canGoForward: boolean = false;
-  private controller: webview.WebviewController = new webview.WebviewController();
+  controller: webview.WebviewController = new webview.WebviewController();
 
   aboutToAppear(): void {
     const params = this.getUIContext().getRouter().getParams() as BrowserParams;
-    const initial = params === undefined ? '' : params.initialUrl;
+    const initial = this.embedded ? this.initial : (params?.initialUrl ?? '');
     this.webSrc = this.normalizeAddress(initial);
     this.currentUrl = this.webSrc;
     this.address = this.webSrc;
   }
 
-  onBackPress(): boolean {
-    if (this.safeCanGoBack()) {
-      this.controller.backward();
-      return true;
-    }
-    return false;
-  }
+
 
   private normalizeAddress(value: string): string {
     const clean = (value ?? '').trim();
@@ -123,7 +135,7 @@ struct Browser {
               if (this.safeCanGoBack()) {
                 this.controller.backward();
               } else {
-                this.getUIContext().getRouter().back();
+                this.onExit();
               }
             })
           Text('›')
@@ -154,7 +166,7 @@ struct Browser {
             .fontSize(13)
             .fontColor($r('app.color.ui_text_primary'))
             .placeholderColor($r('app.color.ui_text_muted'))
-            .caretColor($r('app.color.ui_text_accent'))
+            .caretColor(this.accent())
             .backgroundColor($r('app.color.ui_surface'))
             .border({ width: 1, color: $r('app.color.ui_border') })
             .borderRadius(10)
@@ -167,7 +179,7 @@ struct Browser {
             .fontSize(13)
             .fontColor($r('app.color.ui_text_on_accent'))
             .textAlign(TextAlign.Center)
-            .backgroundColor($r('app.color.ui_browser_accent'))
+            .backgroundColor(this.accent())
             .borderRadius(10)
             .onClick((): void => this.loadAddress())
         }
@@ -231,7 +243,7 @@ struct Browser {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.ui_text_on_accent'))
           .textAlign(TextAlign.Center)
-          .backgroundColor($r('app.color.ui_browser_accent'))
+          .backgroundColor(this.accent())
           .borderRadius(36)
           .shadow({ radius: 12, color: '#55000000', offsetY: 4 })
           .margin({ right: 18, bottom: 22 })

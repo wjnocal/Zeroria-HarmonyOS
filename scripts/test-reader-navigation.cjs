@@ -47,8 +47,8 @@ test('all four original actions and reactive bookmark/read-mode labels remain av
   assert.match(controls, /this\.isCurrentBookmarked\(\) \? '已书签' : '书签'/);
   assert.match(controls, /this\.readerReadMode === 0 \? '长按标记' : '长按笔记'/);
   assert.match(controls, /sys\.symbol\.gearshape'\), '设置'/);
-  assert.match(source, /private readerNavigationStyle[\s\S]*?LayoutMode\.VERTICAL/);
-  assert.match(source, /marked \? \$r\('app\.color\.ui_text_accent'\) : \$r\('sys\.color\.font_primary'\)/);
+  assert.match(source, /private readerAction[\s\S]*?\.onClick\(\(\)\s*=>\s*this\.handleReaderNavigation\(index\)\)/);
+  assert.match(source, /marked \? this\.accent\(\) : \$r\('sys\.color\.font_primary'\)/);
 });
 
 test('catalog/bookmark/settings dispatch to existing operations without changing reading position', () => {
@@ -65,7 +65,8 @@ test('tapping bookmark twice calls toggle twice even while the same native tab s
   handle.call(reader, 1);
   handle.call(reader, 1);
   assert.deepEqual(reader.actions, ['bookmark', 'bookmark']);
-  assert.match(controls, /\.onTabBarClick\(\(index: number\) => this\.handleReaderNavigation\(index\)\)/);
+  assert.doesNotMatch(controls, /\.onTabBarClick\(/);
+  assert.deepEqual(Array.from(controls.matchAll(/this\.readerAction\((\d),/g), m => Number(m[1])), [0,1,2,3]);
 });
 
 test('the long-press hint explains selection without creating an empty note or bookmark', () => {

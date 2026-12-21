@@ -18,24 +18,24 @@ assert.ok(switchMethod);
 const switchTab = vm.runInNewContext(`(function(tab) {${switchMethod[1]}\n})`);
 const newPage = () => {
   const calls = [];
-  return { mainTab: 'shelf', calls, mainTabsController: { changeIndex: (index) => calls.push(index) } };
+  return { tabs:['shelf','discover','plaza','stats','home'], mainTab: 'shelf', calls, mainTabsController: { changeIndex: (index) => calls.push(index) } };
 };
 
 test('programmatic navigation immediately updates the official tab controller', () => {
   const page = newPage();
   switchTab.call(page, 'home');
   assert.equal(page.mainTab, 'home');
-  assert.deepEqual(page.calls, [1]);
+  assert.deepEqual(page.calls, [4]);
   switchTab.call(page, 'shelf');
   assert.equal(page.mainTab, 'shelf');
-  assert.deepEqual(page.calls, [1, 0]);
+  assert.deepEqual(page.calls, [4, 0]);
 });
 
 test('rapid and repeated navigation has no delayed callbacks to overwrite state', () => {
   const page = newPage();
   for (const tab of ['shelf', 'home', 'home', 'shelf', 'home', 'shelf']) switchTab.call(page, tab);
   assert.equal(page.mainTab, 'shelf');
-  assert.deepEqual(page.calls, [1, 0, 1, 0]);
+  assert.deepEqual(page.calls, [4, 0, 4, 0]);
   assert.doesNotMatch(switchMethod[1], /setTimeout|animateTo/);
 });
 
@@ -67,12 +67,12 @@ test('API 26 navigation uses native Tabs and uiMaterial with legacy HdsTabs only
   assert.match(navigation, /HdsTabs\(\{/);
   assert.match(navigation, /if \(deviceInfo\.sdkApiVersion >= 26\) \{\s*Tabs\(\{/);
   assert.match(navigation, /systemMaterial: this\.navigationGlass\.getMaterial\(\)/);
-  assert.match(navigation, /smallBarWidth: 280, mediumBarWidth: 360, largeBarWidth: 440/);
+  assert.match(navigation, /smallBarWidth: 344, mediumBarWidth: 360, largeBarWidth: 440/);
   assert.match(navigation, /\} else \{[\s\S]*?HdsTabs\(\{/);
   assert.equal((navigation.match(/this\.MainNavigationContents\(\)/g) || []).length, 2);
-  assert.equal((navigation.match(/TabContent\(\)/g) || []).length, 2);
+  assert.equal((navigation.match(/TabContent\(\)/g) || []).length, 5);
   assert.match(navigation, /navigationBarStyle\(\$r\('sys\.symbol\.bookshelf'\), '书架'\)/);
-  assert.match(navigation, /navigationBarStyle\(\$r\('sys\.symbol\.house'\), '主页'\)/);
+  assert.match(navigation, /navigationBarStyle\(\$r\('sys\.symbol\.person'\), '我的'\)/);
   assert.match(source, /BottomTabBarStyle\.of\(/);
   assert.match(navigation, /\.barOverlap\(true\)/);
   assert.match(navigation, /\.barPosition\(BarPosition\.End\)/);
@@ -86,8 +86,8 @@ test('API 26 navigation uses native Tabs and uiMaterial with legacy HdsTabs only
 });
 
 test('native selection updates app state and initial index restores the active page', () => {
-  assert.match(source, /index: this\.mainTab === 'shelf' \? 0 : 1/);
-  assert.match(source, /\.onChange\(\(index: number\) => \{\s*this\.mainTab = index === 0 \? 'shelf' : 'home'/);
+  assert.match(source, /index: this\.tabs\.indexOf\(this\.mainTab\)/);
+  assert.match(source, /\.onChange\(\(index: number\) => \{\s*this\.mainTab = this\.tabs\[index\]/);
 });
 
 test('both pages retain camera and gesture safe areas and scrollable navigation clearance', () => {

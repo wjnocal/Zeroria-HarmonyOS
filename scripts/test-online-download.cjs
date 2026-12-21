@@ -36,10 +36,16 @@ const coreFs = {
 };
 const storage = new Map();
 global.AppStorage = { get: (key) => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) };
+let secret;
 const kits = {
+  '@kit.AssetStoreKit': {asset:{
+    Tag:{ALIAS:1,SECRET:2,RETURN_TYPE:3,ACCESSIBILITY:4,CONFLICT_RESOLUTION:5},
+    ReturnType:{ALL:0},Accessibility:{DEVICE_FIRST_UNLOCKED:1},ConflictResolution:{OVERWRITE:0},
+    querySync:()=>secret?[secret]:[],addSync:entry=>{secret=entry},removeSync:()=>{secret=undefined}
+  }},
   '@kit.AbilityKit': {}, '@kit.BasicServicesKit': {},
   '@kit.ArkTS': { util: {
-    TextDecoder: { create: (encoding) => ({ decodeToString: (bytes) => new TextDecoder(encoding).decode(bytes) }) },
+    TextDecoder: { create: (encoding) => ({ decodeWithStream: (bytes) => new TextDecoder().decode(bytes), decodeToString: (bytes) => new TextDecoder(encoding).decode(bytes) }) },
     TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } }
   } },
   '@kit.CoreFileKit': { fileIo: coreFs, hash: {
@@ -113,7 +119,7 @@ const server = http.createServer((request, response) => {
   };
   if (url.pathname === '/book') {
     return end('<h1>测试小说</h1><meta property="og:novel:author" content="测试作者">' +
-      '<div id="toc">' + Array.from({ length: 3 }, (_, i) => `<a href="/chapter${i + 1}">第${i + 1}章</a>`).join('') + '</div>');
+      '<div id="toc">' + Array.from({ length: scenario.length || 3 }, (_, i) => `<a href="/chapter${i + 1}">第${i + 1}章</a>`).join('') + '</div>');
   }
   if (url.pathname.startsWith('/search')) {
     if (url.pathname === '/searchMissing') return end('missing', 404);
@@ -178,6 +184,71 @@ async function test(name, action) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
   try {
+    await test('Fanqie: public TOC, isolated credentials, optional search, body validation and EPUB', async ({ context }) => {
+      const { Fanqie } = load(path.join(data, 'Fanqie'));
+      const raw = JSON.parse(fs.readFileSync(path.join(root,'entry/src/main/resources/rawfile/online_sources.json')));
+      const source = raw.find(s=>s.id==='fanqie');
+      context.resourceManager.getRawFileContent=async()=>new TextEncoder().encode(JSON.stringify([source]));
+      const service=new OnlineBookService(context);
+      const demo='<h1>西游记</h1><span class="author-name-text">吴承恩</span>'+
+        '<a class="chapter-item-title" href="/reader/102">最新章节</a>'+
+        [101,102].map(id=>'<div class="chapter-item"><a class="chapter-item-title" href="/reader/'+id+'">章节'+id+'</a></div>').join('');
+      const url='https://fanqienovel.com/page/7294567301045554191';
+      const config={endpoint:'https://service.example.org',token:'fixture',search:false};
+      const result=await service.resultForUrl(url+'?from=share',['fanqie']);
+      assert.equal(result.url,url);
+      const requests=[];
+      service.requestResponse=async(_,target,opts)=>{
+        requests.push([target,opts]);
+        if(target===url){
+          assert.equal(opts.header['User-Agent'],'NovelReader (HarmonyOS)');
+          const html=process.env.FANQIE_HTML?fs.readFileSync(process.env.FANQIE_HTML,'utf8'):demo;
+          return {responseCode:200,header:{},result:new TextEncoder().encode(html).buffer};
+        }
+        const item=new URL(target).searchParams.get('item_ids');
+        const obj=item?{data:{[item]:{content:'<p>测试正文'+item+'</p>'}}}:
+          {items:[{book_id:'7294567301045554191',book_name:'西游记'}]};
+        return {responseCode:200,result:JSON.stringify(obj)};
+      };
+      const titles=await service.preview(result,new OnlineDownloadCancelToken());
+      assert.equal(result.bookName,'西游记');
+      assert.equal(result.author,'吴承恩');
+      if(process.env.FANQIE_HTML){
+        assert.equal(titles.length,102);
+        assert.match(titles[1],/第一回/);
+        assert.match(titles[101],/第一百回/);
+        console.log('PASS real catalog',titles.length,titles[1],titles.at(-1));
+        return;
+      }
+      assert.deepEqual(titles,['章节101','章节102']);
+      const refs=await service.previewChapters(result,new OnlineDownloadCancelToken());
+      assert.deepEqual(refs.map(r=>r.url),['https://fanqienovel.com/reader/101','https://fanqienovel.com/reader/102']);
+      await rejected(()=>service.downloadToLibrary(result),/配置正文接口/);
+      assert.throws(()=>Fanqie.save({...config,endpoint:'http://unsafe.example'}));
+      assert.throws(()=>Fanqie.text('{"101":{"preview":true,"content":"试读"}}','101'));
+      assert.throws(()=>Fanqie.text('{"101":{"content":"错章"}}','102'));
+      Fanqie.save(config);
+      assert.equal((await service.getSources())[0].searchable,false);
+      config.search=true;
+      Fanqie.save(config);
+      assert.match(await service.testFanqie(config,new OnlineDownloadCancelToken()),/搜索接口可用/);
+      const hits=await service.searchSelected('西游记',['fanqie']);
+      assert.equal(hits[0].url,url);
+      const book=await service.downloadToLibrary(result,'epub');
+      assert.equal(book.downloadComplete,true);
+      assert.deepEqual(LibraryStore.loadChapters(book).map(c=>c.content),['测试正文101','测试正文102']);
+      assert.ok(fs.statSync(book.originalFilePath).size>0);
+      for(const [target,opts] of requests){
+        if(target===url) assert.equal(opts.header.Authorization,undefined);
+        else {
+          assert.equal(new URL(target).origin,config.endpoint);
+          assert.equal(opts.header.Authorization,'Bearer fixture');
+          assert.equal(opts.maxRedirects,0);
+        }
+      }
+      Fanqie.clear();
+      assert.equal(Fanqie.load().endpoint,'');
+    });
     await test('first chapter is readable before completion; progress and notes survive appends', async ({ service, context, result }) => {
       let firstReadable = false;
       const book = await service.downloadToLibrary(result, 'txt', undefined, new OnlineDownloadCancelToken(), (partial) => {
@@ -200,6 +271,29 @@ async function test(name, action) {
       assert.deepEqual(LibraryStore.loadChapters(book).map((chapter) => chapter.content), ['正文-1', '正文-2', '正文-3']);
       const content = fs.readFileSync(book.originalFilePath, 'utf8');
       assert.equal((content.match(/第1章/g) ?? []).length, 1);
+    });
+
+    await test('safe updates append only new chapters and preserve user metadata', async ({service,context,result})=>{
+      const book = await service.downloadToLibrary(result);
+      assert.equal(book.category,'未分类');
+      assert.equal(book.origin.url,result.url);
+      const snap=LibraryStore.load(context);
+      snap.books[0].category='在追';
+      snap.books[0].scrollOffset=110;
+      LibraryStore.save(context,snap);
+      scenario.length=5;
+      assert.equal(await service.checkUpdate(book),2);
+      const updated=await service.downloadToLibrary(result);
+      assert.equal(updated.id,book.id);
+      assert.equal(updated.category,'在追');
+      assert.equal(updated.scrollOffset,110);
+      assert.equal(updated.totalChapters,5);
+      assert.equal(counts.get('/chapter3'),1);
+      assert.equal(LibraryStore.loadChapters(updated)[4].content,'正文-5');
+      assert.equal(await service.checkUpdate(updated),0);
+      scenario.length=2;
+      await rejected(()=>service.downloadToLibrary(result),/没有可安全追加/);
+      assert.equal(LibraryStore.loadChapters(updated).length,5);
     });
 
     await test('failure preserves readable prefix; retry reuses complete cached chapters', async ({ service, context, result }) => {
@@ -419,6 +513,6 @@ async function test(name, action) {
       assert.equal(results.length, 1);
       assert.equal(outputs.length, oldCallbacks);
     });
-    console.log('20 download/search integration checks passed.');
+    console.log('22 download/search integration checks passed.');
   } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -34,7 +34,7 @@ export class BackupService {
     });
 
     const options = new picker.DocumentSaveOptions();
-    options.newFileNames = [`NovelReader-backup-${BackupService.dateName()}.json`];
+    options.newFileNames = [`Zeroria-backup-${BackupService.dateName()}.json`];
     options.fileSuffixChoices = ['JSON 备份|.json'];
     const uris = await new picker.DocumentViewPicker(context).save(options);
     if (uris.length === 0) {
@@ -51,7 +51,7 @@ export class BackupService {
   static async importBackup(context: common.UIAbilityContext): Promise<number> {
     if (OnlineDownloadManager.shared().isRunning()) throw new Error('请先完成或取消下载，再恢复备份');
     const options = new picker.DocumentSelectOptions();
-    options.fileSuffixFilters = ['NovelReader 备份|.json'];
+    options.fileSuffixFilters = ['Zeroria 备份|.json'];
     options.maxSelectNumber = 1;
     const uris = await new picker.DocumentViewPicker(context).select(options);
     if (uris.length === 0) {

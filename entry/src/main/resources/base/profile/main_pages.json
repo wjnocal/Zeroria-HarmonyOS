@@ -1,7 +1,6 @@
 {
   "src": [
     "pages/Index",
-    "pages/OnlineSearch",
     "pages/Browser",
     "pages/OnlineReader"
   ]

@@ -1,5 +1,17 @@
 [
   {
+    "id": "fanqie",
+    "name": "番茄小说",
+    "baseUrl": "https://fanqienovel.com/",
+    "enabled": true,
+    "comment": "粘贴作品详情链接预览目录，下载需在「我的」配置兼容接口",
+    "search": { "disabled": true },
+    "book": { "bookName": "h1", "author": ".author-name-text", "intro": ".page-abstract-content" },
+    "toc": { "item": ".chapter-item a.chapter-item-title" },
+    "chapter": {},
+    "crawl": { "concurrency": 2, "maxRetries": 0 }
+  },
+  {
     "id": "xbiqugu",
     "name": "香书小说",
     "baseUrl": "http://www.xbiqugu.la/",

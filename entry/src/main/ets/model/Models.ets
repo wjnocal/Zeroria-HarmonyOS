@@ -28,6 +28,8 @@ export class BookRecord {
   syncId: string = '';
   syncContentHash: string = '';
   syncUpdatedAt: number = 0;
+  coverPath?:string
+  origin?: OnlineBookResult;
   downloadKey: string = '';
   downloadComplete: boolean = true;
   availableChapters: number = 0;

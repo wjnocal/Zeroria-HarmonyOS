@@ -11,6 +11,7 @@ const dark = colors('dark');
 const pages = ['Index', 'OnlineSearch', 'Browser', 'OnlineReader'].map((name) => ({
   name, source: read(`entry/src/main/ets/pages/${name}.ets`)
 }));
+pages.push({name:'FanqieSettings', source:read('entry/src/main/ets/components/FanqieSettings.ets')});
 let checks = 0;
 const test = (name, callback) => { callback(); checks++; console.log(`PASS ${name}`); };
 const luminance = (hex) => {
@@ -43,23 +44,23 @@ test('system dark mode uses black backgrounds and no light shelf wallpaper', () 
   assert.equal(dark.ui_background, '#000000');
   assert.equal(dark.ui_page_background, '#000000');
   assert.equal(dark.start_window_background, '#000000');
-  assert.match(pages[0].source, /\.opacity\(this\.systemDarkMode \? 0 : this\.backgroundOpacity\)/);
+  assert.match(pages[0].source, /\.opacity\(this\.systemDarkMode \? 0 : this\.backgroundOpacity \* 0\.16\)/);
   for (const { name, source } of pages) {
     assert.doesNotMatch(source, /\.backgroundColor\('#(?:FFFFFF|F7FAF7|F7F4F1|F1F3EF)'\)/, name);
   }
 });
 
-test('all 11 input fields explicitly theme text, placeholder, caret and background', () => {
+test('all 13 input fields explicitly theme text, placeholder, caret and background', () => {
   let inputs = 0;
   for (const { name, source } of pages) {
     for (const match of source.matchAll(/\bText(?:Input|Area)\([\s\S]*?\.backgroundColor\([^\r\n]+\)/g)) {
       inputs++;
       assert.match(match[0], /\.fontColor\(\$r\('app\.color\.ui_text_primary'\)\)/, name);
       assert.match(match[0], /\.placeholderColor\(\$r\('app\.color\.ui_text_muted'\)\)/, name);
-      assert.match(match[0], /\.caretColor\(\$r\('app\.color\.ui_text_accent'\)\)/, name);
+      assert.match(match[0], /\.caretColor\((?:\$r\('app\.color\.ui_text_accent'\)|this\.accent\(\))\)/, name);
     }
   }
-  assert.equal(inputs, 11);
+  assert.equal(inputs, 13);
 });
 
 test('dark input text and placeholders have at least 4.5:1 contrast', () => {
