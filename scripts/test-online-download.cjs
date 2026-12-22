@@ -10,8 +10,7 @@ const crypto = require('node:crypto');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 
-const candidates = [process.env.TYPESCRIPT_PATH, 'typescript',
-  'F:/devecostudio-windows-6.1.1.290/DevEco Studio/tools/hvigor/hvigor/node_modules/typescript'];
+const candidates = [process.env.TYPESCRIPT_PATH, 'typescript'];
 let ts;
 for (const candidate of candidates.filter(Boolean)) {
   try { ts = require(candidate); break; } catch (_) { }
