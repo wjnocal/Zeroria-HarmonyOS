@@ -1,5 +1,15 @@
-import { FanqieSettings } from '../components/FanqieSettings'
-import { preferences } from '@kit.ArkData'
+// SPDX-License-Identifier: AGPL-3.0-only
+// Source attribution and brand notices under section 7(c), (e) are in NOTICE.
+import { FanqieSettings } from '../components/FanqieSettings';
+import { PlatformAccountsSheet } from '../components/PlatformAccounts';
+import { ComicReader } from '../components/ComicReader';
+import { OnboardingOverlay } from '../components/OnboardingOverlay';
+import { OpenSourcePanel } from '../components/OpenSourcePanel';
+import { FanqieWeb } from '../data/FanqieWeb';
+import { OnboardingManager, OnboardingStepInfo } from '../data/OnboardingManager';
+import { CacheSummary, OnlineChapterCache } from '../data/OnlineChapterCache';
+import { fileIo as fs, hash, picker } from '@kit.CoreFileKit';
+import { preferences } from '@kit.ArkData';
 import { OnlineSearch } from './OnlineSearch'
 import { Plaza, Jacket, coverKey, CoverResolver } from '../components/Plaza'
 import { common } from '@kit.AbilityKit';
@@ -115,6 +125,12 @@ struct Index {
   @StorageLink('onlineLibraryRevision') @Watch('onDownloadedChaptersChanged')
   private onlineLibraryRevision: number = 0;
   @StorageLink('openLocalBookId') @Watch('onOpenLocalBookRequested') private requestedBookId: string = '';
+  @StorageLink('fanqieWebEnabled') private fanqieWebEnabled: boolean = false;
+  @State private cacheSummary: CacheSummary = new CacheSummary();
+  @State private browserCacheBytes: number = 0;
+  @State private onboardingVisible: boolean = false;
+  @State private onboardingStep: OnboardingStepInfo = OnboardingManager.STEPS[0];
+  @State private onboardingDeferredReader: boolean = false;
   @State private readerPages: Array<string> = new Array<string>();
   @State private readerCurrentPageText: string = '';
   @State private readerPageParagraphStarts: Array<number> = new Array<number>();
@@ -238,6 +254,14 @@ struct Index {
     this.updateTimer=setInterval(()=>this.checkBooks(),60000)
     this.db = preferences.getPreferencesSync(this.context(),{name:'plaza'})
     this.curl=this.db.getSync('curl',false) as boolean
+    this.fanqieWebEnabled = FanqieWeb.enabled(this.context());
+    const pendingGuide = OnboardingManager.current(this.context());
+    if (pendingGuide !== undefined) {
+      this.onboardingStep = pendingGuide;
+      this.onboardingDeferredReader = false;
+      this.onboardingVisible = true;
+      setTimeout((): void => this.syncOnboardingContext(pendingGuide), 120);
+    }
     this.colorIndex = this.db.getSync('theme',0) as number
     AppStorage.setOrCreate<number>('readerTint',this.colorIndex)
     this.updateNavigationMaterial();
@@ -315,6 +339,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.onboardingVisible) {
+      this.skipOnboarding();
+      return true;
+    }
     if (this.readerSelectionStart >= 0) {
       this.closeReaderSelection();
       return true;
@@ -736,6 +764,250 @@ struct Index {
     this.getUIContext().getRouter().pushUrl({ url: 'pages/Browser' });
   }
 
+  private openFanqieLogin(): void {
+    this.getUIContext().getRouter().pushUrl({
+      url: 'pages/Browser',
+      params: { initialUrl: FanqieWeb.HOME, fanqieLogin: true }
+    });
+  }
+
+  private refreshCacheSummary(): void {
+    const cache = new OnlineChapterCache(this.context());
+    this.cacheSummary = cache.stats();
+    this.browserCacheBytes = this.measureTemporaryCacheBytes();
+  }
+
+  private measureTemporaryCacheBytes(): number {
+    let total = 0;
+    const root = this.context().cacheDir;
+    try {
+      const names = fs.listFileSync(root);
+      for (let i = 0; i < names.length; i++) {
+        if (names[i] === 'online_chapters') {
+          continue;
+        }
+        total += this.directorySize(`${root}/${names[i]}`);
+      }
+    } catch (_) {
+      // Cache directory unavailable.
+    }
+    return total;
+  }
+
+  private directorySize(target: string): number {
+    try {
+      const stat = fs.statSync(target);
+      if (!stat.isDirectory()) {
+        return stat.size;
+      }
+      let sum = 0;
+      const children = fs.listFileSync(target);
+      for (let i = 0; i < children.length; i++) {
+        sum += this.directorySize(`${target}/${children[i]}`);
+      }
+      return sum;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  private clearOnlineChapterCache(): void {
+    if (OnlineDownloadManager.shared().isRunning()) {
+      promptAction.showToast({ message: '当前有下载任务进行中，请等待完成或取消后再清理' });
+      return;
+    }
+    const cache = new OnlineChapterCache(this.context());
+    const cleared = cache.clear();
+    this.refreshCacheSummary();
+    promptAction.showToast({
+      message: cleared.entries > 0 ?
+        `已清理 ${cleared.entries} 个在线章节缓存（${this.formatBytes(cleared.bytes)}）` :
+        '在线章节缓存已是空的'
+    });
+  }
+
+  private clearTemporaryCache(): void {
+    const root = this.context().cacheDir;
+    let freed = 0;
+    try {
+      const names = fs.listFileSync(root);
+      for (let i = 0; i < names.length; i++) {
+        if (names[i] === 'online_chapters') {
+          continue;
+        }
+        const path = `${root}/${names[i]}`;
+        freed += this.directorySize(path);
+        LibraryStore.deleteRecursively(path);
+      }
+    } catch (_) {
+      // Ignore locked system files.
+    }
+    this.refreshCacheSummary();
+    promptAction.showToast({
+      message: freed > 0 ? `已清理临时缓存（${this.formatBytes(freed)}）` : '没有可清理的临时缓存'
+    });
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) {
+      return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  private isComicBook(): boolean {
+    const book = this.currentBook();
+    return book !== undefined && book.fileType === 'epub-comic';
+  }
+
+  private comicThumbUri(chapter: ChapterRecord): string {
+    if (!chapter.content.startsWith('image:')) {
+      return '';
+    }
+    const raw = chapter.content.substring(6);
+    return raw.startsWith('file://') ? raw : `file://${raw}`;
+  }
+
+  private onComicPageChanged(index: number): void {
+    this.chapterIndex = index;
+    this.readerPageIndex = 0;
+    this.persistProgress();
+  }
+
+  private hasAvatar(): boolean {
+    return this.snapshot.avatarPath.length > 0 && fs.accessSync(this.snapshot.avatarPath);
+  }
+
+  private async pickAvatar(): Promise<void> {
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.fileSuffixFilters = ['图片|.png,.jpg,.jpeg,.webp'];
+      options.maxSelectNumber = 1;
+      const viewPicker = new picker.DocumentViewPicker(this.context());
+      const uris = await viewPicker.select(options);
+      if (uris.length === 0) {
+        return;
+      }
+      const uri = uris[0];
+      const avatarDir = `${this.context().filesDir}/avatars`;
+      LibraryStore.ensureDirectory(avatarDir);
+      const extMatch = /\.(png|jpe?g|webp)(?:[?#]|$)/i.exec(uri);
+      const ext = extMatch === null ? 'img' : extMatch[1].toLowerCase();
+      const targetPath = `${avatarDir}/avatar_${Date.now()}.${ext}`;
+      const source = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      try {
+        const dest = fs.openSync(targetPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          fs.copyFileSync(source.fd, dest.fd);
+        } finally {
+          fs.closeSync(dest);
+        }
+      } finally {
+        fs.closeSync(source);
+      }
+      const stat = fs.statSync(targetPath);
+      if (stat.size <= 0 || stat.size > 16 * 1024 * 1024) {
+        LibraryStore.deleteRecursively(targetPath);
+        promptAction.showToast({ message: '头像图片无效或超过 16 MB' });
+        return;
+      }
+      const previous = this.snapshot.avatarPath;
+      const digest = await hash.hash(targetPath, 'sha256');
+      this.snapshot.avatarPath = targetPath;
+      this.snapshot.avatarHash = digest;
+      this.snapshot.avatarUpdatedAt = Date.now();
+      LibraryStore.save(this.context(), this.snapshot);
+      if (previous.length > 0 && previous !== targetPath) {
+        LibraryStore.deleteRecursively(previous);
+      }
+      promptAction.showToast({ message: '头像已更新' });
+    } catch (error) {
+      promptAction.showToast({ message: `选择头像失败：${ErrorText.from(error as BusinessError)}` });
+    }
+  }
+
+  private hasReadableTextBook(): boolean {
+    return this.snapshot.books.some((book: BookRecord): boolean => book.fileType !== 'epub-comic');
+  }
+
+  private syncOnboardingContext(step: OnboardingStepInfo): void {
+    if (step.tab === 'shelf' || step.tab === 'discover' || step.tab === 'plaza' || step.tab === 'home') {
+      if (this.page !== 'shelf') {
+        this.page = 'shelf';
+      }
+      if (this.utilityPage.length > 0) {
+        this.closeUtility();
+      }
+      this.switchMainTab(step.tab);
+    } else if (step.tab === 'reader' && this.page === 'reader' && !this.readerControlsVisible) {
+      this.toggleReaderControls();
+    }
+  }
+
+  private advanceOnboarding(): void {
+    const transition = OnboardingManager.nextTransition(
+      this.onboardingStep.id,
+      this.hasReadableTextBook(),
+      this.onboardingDeferredReader
+    );
+    OnboardingManager.save(this.context(), transition.nextStepId, transition.deferred);
+    if (transition.completed || transition.deferred || transition.nextStepId.length === 0) {
+      this.onboardingVisible = false;
+      this.onboardingDeferredReader = false;
+      if (transition.deferred) {
+        promptAction.showToast({ message: '首次打开文字书时将继续阅读引导' });
+      }
+      return;
+    }
+    const next = OnboardingManager.findStep(transition.nextStepId);
+    if (next === undefined) {
+      this.onboardingVisible = false;
+      return;
+    }
+    this.onboardingStep = next;
+    this.syncOnboardingContext(next);
+  }
+
+  private retreatOnboarding(): void {
+    const prev = OnboardingManager.prevStep(this.onboardingStep.id);
+    if (prev === undefined) {
+      return;
+    }
+    OnboardingManager.save(this.context(), prev.id, false);
+    this.onboardingStep = prev;
+    this.syncOnboardingContext(prev);
+  }
+
+  private skipOnboarding(): void {
+    OnboardingManager.skip(this.context());
+    this.onboardingVisible = false;
+    this.onboardingDeferredReader = false;
+  }
+
+  private replayOnboarding(): void {
+    this.closeUtility();
+    const first = OnboardingManager.replay(this.context());
+    this.onboardingStep = first;
+    this.onboardingDeferredReader = false;
+    this.onboardingVisible = true;
+    this.syncOnboardingContext(first);
+  }
+
+  private clearAvatar(): void {
+    const previous = this.snapshot.avatarPath;
+    this.snapshot.avatarPath = '';
+    this.snapshot.avatarHash = '';
+    this.snapshot.avatarUpdatedAt = Date.now();
+    LibraryStore.save(this.context(), this.snapshot);
+    if (previous.length > 0) {
+      LibraryStore.deleteRecursively(previous);
+    }
+    promptAction.showToast({ message: '已恢复默认头像' });
+  }
+
   private toggleGridMode(): void {
     this.gridMode = !this.gridMode;
     this.snapshot.bookshelfGridMode = this.gridMode;
@@ -925,6 +1197,20 @@ struct Index {
     setTimeout(() => {
       this.readerScroller.scrollTo({ xOffset: 0, yOffset: offset });
     }, 80);
+    OnboardingManager.markReaderOpened(this.context());
+    if (book.fileType !== 'epub-comic') {
+      const deferredStep = OnboardingManager.deferredReader(this.context());
+      if (deferredStep !== undefined) {
+        this.onboardingStep = deferredStep;
+        this.onboardingDeferredReader = true;
+        this.onboardingVisible = true;
+        setTimeout((): void => {
+          if (this.page === 'reader' && !this.readerControlsVisible) {
+            this.toggleReaderControls();
+          }
+        }, 260);
+      }
+    }
   }
 
   private currentBook(): BookRecord | undefined {
@@ -2532,16 +2818,26 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.ui_text_primary'))
             .layoutWeight(1)
-          Text(this.snapshot.userName.length > 0 ? this.snapshot.userName.substring(0, 1) : '默')
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.ui_text_on_accent'))
-            .textAlign(TextAlign.Center)
-            .width(56)
-            .height(56)
-            .borderRadius(28)
-            .backgroundColor(this.accent())
-            .onClick(() => this.openUtility('profile'))
+          if (this.hasAvatar()) {
+            Image(`file://${this.snapshot.avatarPath}`)
+              .width(56)
+              .height(56)
+              .borderRadius(28)
+              .objectFit(ImageFit.Cover)
+              .clip(true)
+              .onClick(() => this.openUtility('profile'))
+          } else {
+            Text(this.snapshot.userName.length > 0 ? this.snapshot.userName.substring(0, 1) : '默')
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.ui_text_on_accent'))
+              .textAlign(TextAlign.Center)
+              .width(56)
+              .height(56)
+              .borderRadius(28)
+              .backgroundColor(this.accent())
+              .onClick(() => this.openUtility('profile'))
+          }
         }
         .width('100%')
         Text(`今日目标 ${Math.floor(this.todayReadingMillis() / 60000)}/${this.snapshot.readingGoalMinutes}分钟 · ${Math.min(100,
@@ -2579,22 +2875,30 @@ struct Index {
           .fontColor($r('app.color.ui_text_primary'))
           .width('100%')
           .margin({ top: 26, bottom: 6 })
+        this.HomeAction(this.fanqieWebEnabled ? '账号管理' : '登录账号',
+          this.fanqieWebEnabled ? '番茄小说已启用 SVIP 网页登录' : '登录番茄 SVIP 账号，全局同步阅读权限',
+          () => this.openUtility('accounts'), 'guide_home_account')
         this.HomeAction('阅读统计', '查看近七天与累计阅读', () => this.openUtility('stats'))
         this.HomeAction('每日阅读目标', `当前 ${this.snapshot.readingGoalMinutes} 分钟`, () => this.openUtility('goal'))
         this.HomeAction('最近阅读', '继续上次阅读的小说', () => this.openUtility('history'))
         this.HomeAction('本机导入', '导入 TXT 或 EPUB', () => {
           this.importBooks();
         })
-        this.HomeAction('在线搜书', '选书源搜索并以 TXT / EPUB 后台下载', () => this.openOnlineSearch())
+        this.HomeAction('在线搜书', '选书源搜索并以 TXT / EPUB 后台下载', () => this.openOnlineSearch(), 'guide_home_online')
         this.HomeAction('内置浏览器', '浏览小说站点并直接进入在线阅读', () => this.openBrowser())
-        this.HomeAction('番茄小说', '正文接口与可选搜索服务', () => this.openUtility('fanqie'))
-        this.HomeAction('WebDAV 同步', '与安卓端同步书籍、进度、书签和笔记', () => this.openUtility('webdav'))
+        this.HomeAction('番茄小说（兼容服务）', '默认已支持原生公开章节；此处可配置自建正文服务', () => this.openUtility('fanqie'))
+        this.HomeAction('WebDAV 同步', '与安卓端同步书籍、进度、书签和笔记', () => this.openUtility('webdav'), 'guide_home_sync')
+        this.HomeAction('清除缓存', '清理在线章节缓存与网页临时缓存', () => {
+          this.refreshCacheSummary();
+          this.openUtility('cache');
+        }, 'guide_home_cache')
         this.HomeAction('备份数据', '导出书籍、进度、书签与笔记', () => {
           this.exportBackup();
         })
         this.HomeAction('恢复数据', '从 Zeroria JSON 备份恢复', () => {
           this.restoreBackup();
         })
+        this.HomeAction('开源说明', 'AGPL-3.0-only 许可、品牌素材规则与第三方声明', () => this.openUtility('licenses'))
       }
       .width('100%')
       .padding({ top: 28, bottom: 100 })
@@ -2614,7 +2918,7 @@ struct Index {
   }
 
   @Builder
-  private HomeAction(title: string, subtitle: string, action: () => void) {
+  private HomeAction(title: string, subtitle: string, action: () => void, viewId: string = '') {
     Row() {
       Column() {
         Text(title).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
@@ -2630,6 +2934,7 @@ struct Index {
     .backgroundColor($r('app.color.ui_shelf_card'))
     .borderRadius(14)
     .margin({ top: 10 })
+    .id(viewId)
     .onClick(action)
   }
 
@@ -2649,8 +2954,11 @@ struct Index {
           Text(this.utilityPage === 'stats' ? '阅读统计' : this.utilityPage === 'history' ? '最近阅读' :
             this.utilityPage === 'goal' ? '每日阅读目标' : this.utilityPage === 'category' ? '分类筛选' :
               this.utilityPage === 'imports' ? '导入记录' : this.utilityPage === 'background' ? '书架背景' :
-                this.utilityPage === 'fanqie' ? '番茄小说' : this.utilityPage === 'online' ? '在线搜书' : this.utilityPage === 'webdav' ? 'WebDAV 同步' :
-                  this.utilityPage === 'profile' ? '个人与设置' : '书籍管理')
+                this.utilityPage === 'accounts' ? (this.fanqieWebEnabled ? '账号管理' : '登录账号') :
+                  this.utilityPage === 'cache' ? '清除缓存' :
+                    this.utilityPage === 'licenses' ? '开源说明' :
+                      this.utilityPage === 'fanqie' ? '番茄小说（兼容服务）' : this.utilityPage === 'online' ? '在线搜书' : this.utilityPage === 'webdav' ? 'WebDAV 同步' :
+                        this.utilityPage === 'profile' ? '个人与设置' : '书籍管理')
             .fontSize(22)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.ui_text_primary'))
@@ -2950,6 +3258,80 @@ struct Index {
             .width('100%')
             .margin({ top: 6 })
           }
+        } else if (this.utilityPage === 'accounts') {
+          PlatformAccountsSheet({
+            tint: this.accent(),
+            onOpenFanqieLogin: (): void => this.openFanqieLogin(),
+            onDisabled: (): void => {
+              this.fanqieWebEnabled = FanqieWeb.enabled(this.context());
+            },
+            onClose: (): void => this.closeUtility()
+          })
+        } else if (this.utilityPage === 'cache') {
+          Column({ space: 12 }) {
+            Text('清理缓存不会删除书架上的书籍、阅读进度、书签、笔记或 WebDAV 配置。')
+              .fontSize(14)
+              .lineHeight(21)
+              .fontColor($r('app.color.ui_text_secondary'))
+              .width('100%')
+            Column({ space: 6 }) {
+              Text('在线章节缓存')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.ui_text_primary'))
+              Text(`当前 ${this.cacheSummary.entries} 个章节缓存 · ${this.formatBytes(this.cacheSummary.bytes)}`)
+                .fontSize(13)
+                .fontColor($r('app.color.ui_text_secondary'))
+              Button('清除在线章节缓存')
+                .width('100%')
+                .height(42)
+                .fontSize(14)
+                .fontColor($r('app.color.ui_text_on_accent'))
+                .backgroundColor(this.accent())
+                .borderRadius(10)
+                .margin({ top: 6 })
+                .onClick((): void => this.clearOnlineChapterCache())
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(14)
+            .backgroundColor($r('app.color.ui_surface_subtle'))
+            .borderRadius(14)
+
+            Column({ space: 6 }) {
+              Text('其他临时缓存')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.ui_text_primary'))
+              Text(`网页与临时文件 · ${this.formatBytes(this.browserCacheBytes)}（不退出番茄登录）`)
+                .fontSize(13)
+                .fontColor($r('app.color.ui_text_secondary'))
+              Button('清除临时缓存')
+                .width('100%')
+                .height(42)
+                .fontSize(14)
+                .fontColor($r('app.color.ui_text_primary'))
+                .backgroundColor($r('app.color.ui_surface_button'))
+                .borderRadius(10)
+                .margin({ top: 6 })
+                .onClick((): void => this.clearTemporaryCache())
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(14)
+            .backgroundColor($r('app.color.ui_surface_subtle'))
+            .borderRadius(14)
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 16 })
+        } else if (this.utilityPage === 'licenses') {
+          OpenSourcePanel({
+            tint: this.accent(),
+            onOpenUrl: (url: string): void => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/Browser', params: { initialUrl: url } });
+            },
+            onClose: (): void => this.closeUtility()
+          })
         } else if (this.utilityPage === 'fanqie') {
           FanqieSettings({ tint:this.accent() })
         } else if (this.utilityPage === 'webdav') {
@@ -3033,6 +3415,46 @@ struct Index {
               this.syncWebDav();
             })
         } else if (this.utilityPage === 'profile') {
+          Row({ space: 14 }) {
+            if (this.hasAvatar()) {
+              Image(`file://${this.snapshot.avatarPath}`)
+                .width(64)
+                .height(64)
+                .borderRadius(32)
+                .objectFit(ImageFit.Cover)
+                .clip(true)
+            } else {
+              Text(this.snapshot.userName.length > 0 ? this.snapshot.userName.substring(0, 1) : '默')
+                .fontSize(24)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.ui_text_on_accent'))
+                .textAlign(TextAlign.Center)
+                .width(64)
+                .height(64)
+                .borderRadius(32)
+                .backgroundColor(this.accent())
+            }
+            Column({ space: 8 }) {
+              Button('选择头像')
+                .height(36)
+                .fontSize(14)
+                .fontColor($r('app.color.ui_text_on_accent'))
+                .backgroundColor(this.accent())
+                .borderRadius(10)
+                .onClick((): void => {
+                  this.pickAvatar();
+                })
+              if (this.hasAvatar()) {
+                Text('恢复默认头像')
+                  .fontSize(13)
+                  .fontColor($r('app.color.ui_text_secondary'))
+                  .onClick((): void => this.clearAvatar())
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .margin({ top: 18 })
           TextInput({ text: this.profileNameDraft, placeholder: '昵称' })
             .height(50)
             .fontSize(16)
@@ -3050,6 +3472,20 @@ struct Index {
             .backgroundColor(this.accent())
             .margin({ top: 12 })
             .onClick(() => this.saveProfile())
+          Button('重新查看新手教程')
+            .width('100%')
+            .height(46)
+            .fontColor($r('app.color.ui_text_primary'))
+            .backgroundColor($r('app.color.ui_surface_button'))
+            .margin({ top: 12 })
+            .onClick(() => this.replayOnboarding())
+          Button('开源说明与许可')
+            .width('100%')
+            .height(46)
+            .fontColor($r('app.color.ui_text_primary'))
+            .backgroundColor($r('app.color.ui_surface_button'))
+            .margin({ top: 12 })
+            .onClick(() => this.openUtility('licenses'))
           Button('清除阅读统计')
             .width('100%')
             .height(46)
@@ -3544,7 +3980,18 @@ struct Index {
   private ReaderPage() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
-        if (this.readerReadMode === 1) {
+        if (this.isComicBook()) {
+          ComicReader({
+            chapters: this.chapters,
+            chapterIndex: $chapterIndex,
+            readMode: this.readerReadMode,
+            backgroundColorValue: this.readerBackground(),
+            textColorValue: this.readerTextColor(),
+            safeTop: this.readerSafeTop(),
+            onToggleControls: (): void => this.toggleReaderControls(),
+            onPageChanged: (index: number): void => this.onComicPageChanged(index)
+          })
+        } else if (this.readerReadMode === 1) {
           Scroll(this.readerScroller) {
           Column() {
             Text(this.currentChapter().title)
@@ -3706,6 +4153,57 @@ struct Index {
             .border({ width: { bottom: 0.5 }, color: '#DDE1DC' })
 
             if (this.drawerTab === 'catalog') {
+              if (this.isComicBook()) {
+                Grid(this.catalogScroller) {
+                  ForEach(this.chapters, (chapter: ChapterRecord, index: number) => {
+                    GridItem() {
+                      Column({ space: 4 }) {
+                        if (this.comicThumbUri(chapter).length > 0) {
+                          Image(this.comicThumbUri(chapter))
+                            .width('100%')
+                            .aspectRatio(0.72)
+                            .objectFit(ImageFit.Cover)
+                            .borderRadius(8)
+                            .border({
+                              width: index === this.chapterIndex ? 2 : 0.5,
+                              color: index === this.chapterIndex ? this.accent() : $r('app.color.ui_border')
+                            })
+                        } else {
+                          Column() {
+                            Text(chapter.title)
+                              .fontSize(12)
+                              .fontColor($r('app.color.ui_text_secondary'))
+                              .maxLines(3)
+                              .textAlign(TextAlign.Center)
+                          }
+                          .width('100%')
+                          .aspectRatio(0.72)
+                          .justifyContent(FlexAlign.Center)
+                          .padding(6)
+                          .backgroundColor($r('app.color.ui_surface_subtle'))
+                          .borderRadius(8)
+                          .border({
+                            width: index === this.chapterIndex ? 2 : 0.5,
+                            color: index === this.chapterIndex ? this.accent() : $r('app.color.ui_border')
+                          })
+                        }
+                        Text(`${index + 1}`)
+                          .fontSize(12)
+                          .fontWeight(index === this.chapterIndex ? FontWeight.Bold : FontWeight.Normal)
+                          .fontColor(index === this.chapterIndex ? this.accent() : $r('app.color.ui_text_secondary'))
+                      }
+                      .width('100%')
+                      .onClick(() => this.changeChapter(index))
+                    }
+                  }, (chapter: ChapterRecord, index: number) => `thumb_${index}_${chapter.title}`)
+                }
+                .columnsTemplate('1fr 1fr 1fr')
+                .columnsGap(8)
+                .rowsGap(10)
+                .padding({ left: 14, right: 14, top: 12, bottom: 16 })
+                .layoutWeight(1)
+                .scrollBar(BarState.On)
+              } else {
               List({scroller:this.catalogScroller}) {
                 ForEach(this.chapters, (chapter: ChapterRecord, index: number) => {
                   ListItem() {
@@ -3735,6 +4233,7 @@ struct Index {
               .layoutWeight(1)
               .scrollBar(BarState.On).scrollBarWidth(7).scrollBarColor(this.accent())
               .onAppear(()=>{setTimeout(()=>{if(this.showCatalog && this.drawerTab==='catalog') this.catalogScroller.scrollToIndex(this.chapterIndex,false,ScrollAlign.CENTER)},60)})
+              }
             } else if (this.drawerTab === 'bookmark') {
               if (this.currentBookmarks().length === 0) {
                 Text('还没有书签')
@@ -4014,10 +4513,23 @@ struct Index {
   }
 
   build() {
-    if (this.page === 'reader') {
-      this.ReaderPage();
-    } else {
-      this.ShelfPage();
+    Stack() {
+      if (this.page === 'reader') {
+        this.ReaderPage();
+      } else {
+        this.ShelfPage();
+      }
+      if (this.onboardingVisible) {
+        OnboardingOverlay({
+          step: this.onboardingStep,
+          tint: this.accent(),
+          onNext: (): void => this.advanceOnboarding(),
+          onPrev: (): void => this.retreatOnboarding(),
+          onSkip: (): void => this.skipOnboarding()
+        })
+      }
     }
+    .width('100%')
+    .height('100%')
   }
 }

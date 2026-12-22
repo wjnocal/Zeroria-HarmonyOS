@@ -1,9 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
+import { FanqieWeb } from '../data/FanqieWeb';
 
 class BrowserParams {
   initialUrl: string = '';
+  fanqieLogin: boolean = false;
 }
 
 @Entry
@@ -21,6 +23,7 @@ struct Browser {
 export struct BrowserPane {
   @Prop embedded:boolean=false
   @Prop initial:string=''
+  @Prop fanqieLogin:boolean=false
   onExit:()=>void=()=>{this.getUIContext().getRouter().back()}
   @StorageLink('readerTint') private tint:number=0
   private accent():ResourceColor{
@@ -34,14 +37,37 @@ export struct BrowserPane {
   @State private progress: number = 0;
   @State private canGoBack: boolean = false;
   @State private canGoForward: boolean = false;
+  @State private loginMode: boolean = false;
   controller: webview.WebviewController = new webview.WebviewController();
 
   aboutToAppear(): void {
     const params = this.getUIContext().getRouter().getParams() as BrowserParams;
-    const initial = this.embedded ? this.initial : (params?.initialUrl ?? '');
+    this.loginMode = this.fanqieLogin || (params?.fanqieLogin === true);
+    const initial = this.embedded ? this.initial : (params?.initialUrl ?? (this.loginMode ? FanqieWeb.HOME : ''));
     this.webSrc = this.normalizeAddress(initial);
     this.currentUrl = this.webSrc;
     this.address = this.webSrc;
+    if (this.loginMode) {
+      this.pageTitle = '番茄官网登录';
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.loginMode || this.currentUrl.indexOf('fanqienovel.com') >= 0) {
+      FanqieWeb.flushCookies();
+    }
+  }
+
+  private async completeFanqieLogin(): Promise<void> {
+    await FanqieWeb.flushCookies();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (!FanqieWeb.hasSessionCookie()) {
+      promptAction.showToast({ message: '未检测到番茄登录状态，请先在网页右上角完成登录' });
+      return;
+    }
+    FanqieWeb.setEnabled(context, true);
+    promptAction.showToast({ message: '已启用番茄网页登录，全局生效' });
+    this.onExit();
   }
 
 
@@ -116,9 +142,21 @@ export struct BrowserPane {
             .fontColor($r('app.color.ui_text_secondary'))
             .maxLines(1)
             .layoutWeight(1)
-          Text('网页阅读 · 不保存浏览记录')
-            .fontSize(11)
-            .fontColor($r('app.color.ui_text_muted'))
+          if (this.loginMode) {
+            Button('完成')
+              .height(30)
+              .fontSize(13)
+              .fontColor($r('app.color.ui_text_on_accent'))
+              .backgroundColor(this.accent())
+              .borderRadius(8)
+              .onClick((): void => {
+                this.completeFanqieLogin();
+              })
+          } else {
+            Text('网页阅读 · 不保存浏览记录')
+              .fontSize(11)
+              .fontColor($r('app.color.ui_text_muted'))
+          }
         }
         .width('100%')
 
@@ -206,7 +244,8 @@ export struct BrowserPane {
           .domStorageAccess(true)
           .databaseAccess(true)
           .mixedMode(MixedMode.Compatible)
-          .userAgent('Mozilla/5.0 (Linux; HarmonyOS; Mobile) AppleWebKit/537.36 Chrome/114.0 Mobile Safari/537.36 NovelReader/OnlineBrowser')
+          .userAgent(this.loginMode ? FanqieWeb.DESKTOP_UA :
+            'Mozilla/5.0 (Linux; HarmonyOS; Mobile) AppleWebKit/537.36 Chrome/114.0 Mobile Safari/537.36 NovelReader/OnlineBrowser')
           .onPageBegin((event: OnPageBeginEvent): void => {
             this.currentUrl = event.url;
             this.address = event.url;
@@ -218,6 +257,9 @@ export struct BrowserPane {
             this.address = event.url;
             this.progress = 100;
             this.updateNavigation();
+            if (this.loginMode || event.url.indexOf('fanqienovel.com') >= 0) {
+              FanqieWeb.flushCookies();
+            }
           })
           .onProgressChange((event: OnProgressChangeEvent): void => {
             this.progress = event.newProgress;
@@ -235,19 +277,21 @@ export struct BrowserPane {
             return true;
           })
 
-        Text('在线\n阅读')
-          .width(72)
-          .height(72)
-          .fontSize(14)
-          .lineHeight(20)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ui_text_on_accent'))
-          .textAlign(TextAlign.Center)
-          .backgroundColor(this.accent())
-          .borderRadius(36)
-          .shadow({ radius: 12, color: '#55000000', offsetY: 4 })
-          .margin({ right: 18, bottom: 22 })
-          .onClick((): void => this.openOnlineReader())
+        if (!this.loginMode) {
+          Text('在线\n阅读')
+            .width(72)
+            .height(72)
+            .fontSize(14)
+            .lineHeight(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.ui_text_on_accent'))
+            .textAlign(TextAlign.Center)
+            .backgroundColor(this.accent())
+            .borderRadius(36)
+            .shadow({ radius: 12, color: '#55000000', offsetY: 4 })
+            .margin({ right: 18, bottom: 22 })
+            .onClick((): void => this.openOnlineReader())
+        }
       }
       .layoutWeight(1)
       .width('100%')

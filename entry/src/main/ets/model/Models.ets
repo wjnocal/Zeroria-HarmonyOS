@@ -102,6 +102,9 @@ export class LibrarySnapshot {
   bookshelfGridMode: boolean = true;
   bookshelfSortMode: number = 0;
   userName: string = '默认用户';
+  avatarPath: string = '';
+  avatarHash: string = '';
+  avatarUpdatedAt: number = 0;
   syncDeviceId: string = '';
   profileUpdatedAt: number = 0;
   settingsUpdatedAt: number = 0;
@@ -188,6 +191,7 @@ export class ParsedBook {
   author: string = '';
   description: string = '';
   fileType: string = '';
+  coverPath: string = '';
   chapters: Array<ChapterRecord> = new Array<ChapterRecord>();
 }
 

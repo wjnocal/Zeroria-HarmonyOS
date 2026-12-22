@@ -1,5 +1,7 @@
-import { Fanqie } from '../data/Fanqie'
-import { BrowserPane } from './Browser'
+import { Fanqie } from '../data/Fanqie';
+import { FanqieWeb } from '../data/FanqieWeb';
+import { PlatformAccountsSheet } from '../components/PlatformAccounts';
+import { BrowserPane } from './Browser';
 import { preferences } from '@kit.ArkData'
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
@@ -86,13 +88,20 @@ export struct OnlineSearch {
   }
 
   @StorageLink('fanqieRevision') @Watch('refreshFanqie') private fanqieRevision:number=0
+  @StorageLink('fanqieWebEnabled') private fanqieWebEnabled:boolean=false
   private async refreshFanqie():Promise<void>{
     if (!this.service) return
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.fanqieWebEnabled = FanqieWeb.enabled(context);
     this.stopSearch()
     this.sources = await this.service.getSources()
-    this.toggleSource('fanqie', Fanqie.load().search)
+    const fanqieInfo = this.sources.find((s: OnlineSourceInfo): boolean => s.id === 'fanqie');
+    this.toggleSource('fanqie', fanqieInfo?.searchable ?? true)
     this.db?.putSync('selection',this.selectedSourceIds)
     this.db?.flush()
+    if (this.pick && this.candidate.sourceId === 'fanqie' && this.candidate.url.length > 0) {
+      this.preview(this.candidate)
+    }
   }
 
   private async loadSources(): Promise<void> {
@@ -127,7 +136,7 @@ export struct OnlineSearch {
       promptAction.showToast({ message: this.mode === 'keyword' ? '请输入书名或作者' : '请输入书籍详情页网址' });
       return;
     }
-    this.mode=/^https?:\/\//i.test(value)?'url':'keyword'
+    this.mode=(/^https?:\/\//i.test(value) || /^[0-9]{10,22}$/.test(value))?'url':'keyword'
     if (this.mode==='keyword' && this.selectedSourceIds.length === 0) {
       promptAction.showToast({ message: '请至少选择一个书源' });
       return;
@@ -183,46 +192,101 @@ export struct OnlineSearch {
   @State private headings:string[]=[]
   @State private candidate:OnlineBookResult=new OnlineBookResult()
   @State private previewMessage:string=''
+  @State private previewLocked:number=0
+  @State private showAccounts:boolean=false
   private previewToken?:OnlineDownloadCancelToken
+  private openFanqieLogin(): void {
+    this.getUIContext().getRouter().pushUrl({
+      url: 'pages/Browser',
+      params: { initialUrl: FanqieWeb.HOME, fanqieLogin: true }
+    });
+  }
+  @Builder
+  private accountsSheet() {
+    Column({ space: 8 }) {
+      Text(this.fanqieWebEnabled ? '账号管理' : '登录账号')
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.ui_text_primary'))
+        .width('100%')
+      PlatformAccountsSheet({
+        tint: this.accent(),
+        onOpenFanqieLogin: (): void => this.openFanqieLogin(),
+        onDisabled: (): void => {
+          if (this.pick && this.candidate.sourceId === 'fanqie') {
+            this.preview(this.candidate);
+          }
+        },
+        onClose: (): void => { this.showAccounts = false; }
+      })
+    }.padding(22).width('100%')
+  }
   private async preview(result:OnlineBookResult):Promise<void>{
     this.previewToken?.cancel()
     const token=new OnlineDownloadCancelToken()
     this.previewToken=token
     this.candidate=result
     this.headings=[]
+    this.previewLocked=0
     this.previewMessage='正在读取目录…'
     this.previewing=true
     this.pick=true
     try{
-      const names=await this.service!.preview(result,token)
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.fanqieWebEnabled = FanqieWeb.enabled(context);
+      const detail=await this.service!.previewDetail(result,token)
       if(!token.cancelled){
         if(result.sourceId==='fanqie') this.candidate.bookName=result.bookName
+        const names=detail.chapters.map((c)=>c.title)
         this.headings=names
-        this.previewMessage=names.length?'共 '+names.length+' 章 · '+names[names.length-1]:'此书源暂时没有目录'
+        this.previewLocked=detail.locked
+        const lockedHint = detail.locked > 0 ? `（另有 ${detail.locked} 章锁定）` : ''
+        this.previewMessage=names.length?'共 '+names.length+' 章'+lockedHint+' · '+names[names.length-1]:'此书源暂时没有目录'
       }
-    }catch(_){if(!token.cancelled)this.previewMessage='无法读取目录，请重试或切换书源'}
+    }catch(error){
+      if(!token.cancelled){
+        const message = error instanceof Error ? error.message : ''
+        this.previewMessage = message.length > 0 ? message : '无法读取目录，请重试或切换书源'
+      }
+    }
   }
   @Builder
   private directory(){
     Column({space:14}){
       Text(this.candidate.bookName).fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
       Text(this.candidate.sourceName+' · '+this.previewMessage).fontSize(14).fontColor($r('app.color.ui_text_secondary'))
+      if(this.candidate.sourceId==='fanqie' && Fanqie.load().endpoint.length===0){
+        Row({ space: 10 }) {
+          Text(this.fanqieWebEnabled ? '已启用番茄 SVIP 网页登录' :
+            (this.previewLocked > 0 ? `另有 ${this.previewLocked} 章需番茄权限` : '当前仅预览公开章节'))
+            .fontSize(13)
+            .fontColor($r('app.color.ui_text_secondary'))
+            .layoutWeight(1)
+          Button(this.fanqieWebEnabled ? '账号管理' : '登录番茄 SVIP')
+            .height(32)
+            .fontSize(13)
+            .fontColor($r('app.color.ui_text_on_accent'))
+            .backgroundColor(this.accent())
+            .borderRadius(8)
+            .onClick((): void => { this.showAccounts = true; })
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor($r('app.color.ui_surface_subtle'))
+        .borderRadius(12)
+        .bindSheet($$this.showAccounts, this.accountsSheet(), { height: '58%', showClose: true })
+      }
       List(){
         ForEach(this.headings,(heading:string,index:number)=>{
           ListItem(){Text(heading).fontSize(15).fontColor($r('app.color.ui_text_primary')).padding(12).maxLines(2)}
         },(h:string,i:number)=>i+':'+h)
       }.layoutWeight(1).width('100%').scrollBar(BarState.On).scrollBarWidth(7)
-      if(this.candidate.sourceId==='fanqie' && !Fanqie.load().endpoint){
-        Text('仅预览目录。下载请先到「我的 → 番茄小说」配置正文接口。')
-          .fontSize(14).fontColor($r('app.color.ui_text_secondary'))
-      } else {
       Row({space:8}){this.FormatSegment('TXT','txt');this.FormatSegment('EPUB','epub')}.width('100%')
       Button(this.headings.length?'下载或追加章节 · '+this.format.toUpperCase():'重新读取目录')
         .backgroundColor(this.accent()).width('100%').onClick(()=>{
           if(this.headings.length){this.pick=false;this.beginDownload(this.candidate)}
           else this.preview(this.candidate)
         })
-      }
     }.padding(22).width('100%').height('100%')
   }
   private beginDownload(result: OnlineBookResult): void {

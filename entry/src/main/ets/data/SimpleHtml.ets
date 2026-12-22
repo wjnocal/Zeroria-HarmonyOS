@@ -383,7 +383,7 @@ export class SimpleHtml {
     return output;
   }
 
-  private static decodeEntities(value: string): string {
+  static decodeEntities(value: string): string {
     const named = new Map<string, string>([
       ['nbsp', ' '], ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"],
       ['ldquo', '“'], ['rdquo', '”'], ['lsquo', '‘'], ['rsquo', '’'], ['hellip', '…'], ['mdash', '—']

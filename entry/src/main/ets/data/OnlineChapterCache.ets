@@ -15,12 +15,49 @@ class CacheFile {
   modified: number = 0;
 }
 
+export class CacheSummary {
+  entries: number = 0;
+  bytes: number = 0;
+}
+
 export class OnlineChapterCache {
   private root: string;
 
   constructor(context: common.UIAbilityContext) {
     this.root = `${context.cacheDir}/online_chapters`;
     LibraryStore.ensureDirectory(this.root);
+  }
+
+  stats(): CacheSummary {
+    const summary = new CacheSummary();
+    try {
+      const names = fs.listFileSync(this.root);
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const path = `${this.root}/${name}`;
+        try {
+          const stat = fs.statSync(path);
+          if (!stat.isDirectory()) {
+            summary.bytes += stat.size;
+            if (name.endsWith('.txt')) {
+              summary.entries++;
+            }
+          }
+        } catch (_) {
+          // Ignore races on individual cache entries.
+        }
+      }
+    } catch (_) {
+      // Directory may not exist yet.
+    }
+    return summary;
+  }
+
+  clear(): CacheSummary {
+    const summary = this.stats();
+    LibraryStore.deleteRecursively(this.root);
+    LibraryStore.ensureDirectory(this.root);
+    return summary;
   }
 
   async read(identity: string): Promise<string> {

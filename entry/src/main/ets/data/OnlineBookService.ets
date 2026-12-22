@@ -1,4 +1,6 @@
-import { Fanqie, FanqieConfig } from './Fanqie'
+import { Fanqie, FanqieConfig } from './Fanqie';
+import { FanqieCatalog, FanqieCatalogChapter, FanqieNative, FanqieSearchPage } from './FanqieNative';
+import { FanqieWeb, FanqieWebSession } from './FanqieWeb';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
@@ -89,6 +91,14 @@ class OnlineSource {
 export class ChapterReference {
   title: string = '';
   url: string = '';
+  bookId: string = '';
+  useSession: boolean = false;
+}
+
+export class CatalogPreview {
+  chapters: Array<ChapterReference> = new Array<ChapterReference>();
+  locked: number = 0;
+  frontMatter: number = 0;
 }
 
 export type OnlineProgress = (message: string, completed?: number, total?: number) => void;
@@ -153,6 +163,17 @@ export class OnlineBookService {
     this.searchOptions = searchOptions;
   }
 
+  private hasCustomFanqieEndpoint(): boolean {
+    return Fanqie.load().endpoint.trim().length > 0;
+  }
+
+  private fanqieSearchEnabled(): boolean {
+    if (this.hasCustomFanqieEndpoint()) {
+      return Fanqie.load().search;
+    }
+    return true;
+  }
+
   async getSources(): Promise<Array<OnlineSourceInfo>> {
     await this.ensureSources();
     return this.sources.map((source: OnlineSource): OnlineSourceInfo => {
@@ -161,7 +182,7 @@ export class OnlineBookService {
       info.name = source.name;
       info.baseUrl = source.baseUrl;
       info.enabled = source.enabled;
-      info.searchable = source.id === 'fanqie' ? Fanqie.load().search : !source.search.disabled && source.search.url.length > 0 && source.search.result.length > 0;
+      info.searchable = source.id === 'fanqie' ? this.fanqieSearchEnabled() : !source.search.disabled && source.search.url.length > 0 && source.search.result.length > 0;
       info.needProxy = source.needProxy;
       info.comment = source.comment;
       info.concurrency = source.crawl.concurrency;
@@ -204,6 +225,11 @@ export class OnlineBookService {
   async resultForUrl(url: string, sourceIds: Array<string>): Promise<OnlineBookResult> {
     await this.ensureSources();
     const selected = new Set<string>(sourceIds);
+    const fanqieHit = FanqieNative.fromLink(url);
+    if (fanqieHit !== undefined && selected.has('fanqie') &&
+      this.sources.some((item: OnlineSource): boolean => item.enabled && item.id === 'fanqie')) {
+      return fanqieHit;
+    }
     const source = this.sources.find((item: OnlineSource): boolean => item.enabled && selected.has(item.id) &&
       this.sameHost(url, item.baseUrl));
     if (source === undefined) {
@@ -223,7 +249,7 @@ export class OnlineBookService {
     cancelToken.throwIfCancelled();
     const enabled = this.sources.filter((source: OnlineSource): boolean => source.enabled &&
       (selected === undefined || selected.has(source.id)) &&
-      (source.id === 'fanqie' ? Fanqie.load().search : !source.search.disabled &&
+      (source.id === 'fanqie' ? this.fanqieSearchEnabled() : !source.search.disabled &&
         source.search.url.length > 0 && source.search.result.length > 0));
     let failedSources = 0;
     let completedSources = 0;
@@ -352,22 +378,57 @@ export class OnlineBookService {
   }
 
   async preview(result:OnlineBookResult,token:OnlineDownloadCancelToken):Promise<string[]> {
-    const refs = await this.previewChapters(result, token)
-    return refs.map((ref:ChapterReference)=>ref.title)
+    const detail = await this.previewDetail(result, token);
+    return detail.chapters.map((ref: ChapterReference): string => ref.title);
   }
 
   async previewChapters(result:OnlineBookResult,token:OnlineDownloadCancelToken):Promise<ChapterReference[]> {
-    await this.ensureSources()
-    const source=this.sources.find((s:OnlineSource)=>s.enabled && s.id===result.sourceId)
-    if(!source)throw new Error('书源已停用')
-    const document=await this.requestDocument(result.url,source,'',false,token)
+    const detail = await this.previewDetail(result, token);
+    return detail.chapters;
+  }
+
+  async previewDetail(result: OnlineBookResult, token: OnlineDownloadCancelToken): Promise<CatalogPreview> {
+    await this.ensureSources();
+    const source = this.sources.find((s: OnlineSource): boolean => s.enabled && s.id === result.sourceId);
+    if (!source) throw new Error('书源已停用');
     if (source.id === 'fanqie') {
-      result.bookName = this.selectValue(document, source.book.bookName, true) || result.bookName
-      result.author = this.selectValue(document, source.book.author, true)
+      const canonicalUrl = FanqieNative.canonical(result.url);
+      result.url = canonicalUrl;
+      const rawHtml = await this.requestRawText(canonicalUrl, source, token, undefined, 'NovelReader (HarmonyOS)');
+      if (FanqieNative.hasInitialState(rawHtml)) {
+        const detail = FanqieNative.parseDetail(rawHtml, canonicalUrl);
+        result.bookName = detail.bookName || result.bookName;
+        result.author = detail.author;
+        const catalog = await this.fanqieNativeCatalog(source, detail.bookId, detail.chapterTotal, token);
+        const preview = new CatalogPreview();
+        preview.locked = catalog.locked;
+        preview.frontMatter = catalog.frontMatter;
+        preview.chapters = catalog.chapters.map((item: FanqieCatalogChapter): ChapterReference => {
+          const ref = new ChapterReference();
+          ref.bookId = item.bookId;
+          ref.title = item.title;
+          ref.url = item.url;
+          ref.useSession = !this.hasCustomFanqieEndpoint() && FanqieWeb.enabled(this.context);
+          return ref;
+        });
+        token.throwIfCancelled();
+        return preview;
+      }
+      const document = SimpleHtml.parse(rawHtml, canonicalUrl);
+      result.bookName = this.selectValue(document, source.book.bookName, true) || result.bookName;
+      result.author = this.selectValue(document, source.book.author, true);
+      const fallbackRefs = await this.parseToc(source, canonicalUrl, document, token);
+      token.throwIfCancelled();
+      const preview = new CatalogPreview();
+      preview.chapters = fallbackRefs;
+      return preview;
     }
-    const refs=await this.parseToc(source,result.url,document,token)
-    token.throwIfCancelled()
-    return refs
+    const document = await this.requestDocument(result.url, source, '', false, token);
+    const refs = await this.parseToc(source, result.url, document, token);
+    token.throwIfCancelled();
+    const preview = new CatalogPreview();
+    preview.chapters = refs;
+    return preview;
   }
 
   async checkUpdate(book:BookRecord):Promise<number>{
@@ -377,6 +438,25 @@ export class OnlineBookService {
     const source=this.sources.find((s:OnlineSource)=>s.enabled && s.id===result.sourceId && this.sameHost(result.url,s.baseUrl))
     if(!source)return 0
     const token=new OnlineDownloadCancelToken()
+    if (source.id === 'fanqie') {
+      const canonicalUrl = FanqieNative.canonical(result.url);
+      const rawHtml = await this.requestRawText(canonicalUrl, source, token, undefined, 'NovelReader (HarmonyOS)');
+      if (FanqieNative.hasInitialState(rawHtml)) {
+        const detail = FanqieNative.parseDetail(rawHtml, canonicalUrl);
+        if ((detail.bookName && detail.bookName !== book.title) || (detail.author && detail.author !== book.author)) {
+          return 0;
+        }
+        const catalog = await this.fanqieNativeCatalog(source, detail.bookId, detail.chapterTotal, token);
+        const refs = catalog.chapters.map((item: FanqieCatalogChapter): ChapterReference => {
+          const ref = new ChapterReference();
+          ref.bookId = item.bookId;
+          ref.title = item.title;
+          ref.url = item.url;
+          return ref;
+        });
+        return this.additions(LibraryStore.loadChapters(book), refs).length;
+      }
+    }
     const doc=await this.requestDocument(result.url,source,'',false,token)
     const title=this.selectValue(doc,source.book.bookName,true).trim()
     const author=this.cleanAuthor(this.selectValue(doc,source.book.author,true))
@@ -394,17 +474,64 @@ export class OnlineBookService {
       throw new Error('书源已不存在，请重新搜索');
     }
     cancelToken.throwIfCancelled();
-    if (source.id === 'fanqie') Fanqie.validate(Fanqie.load())
+    const useCustomFanqie = source.id === 'fanqie' && this.hasCustomFanqieEndpoint();
+    if (useCustomFanqie) {
+      Fanqie.validate(Fanqie.load());
+    }
     progress?.('正在读取书籍信息', 0, 0);
-    const bookDocument = await this.requestDocument(result.url, source, '', false, cancelToken);
-    const resultTitle = result.bookName === '网址下载' ? this.genericBookTitle(bookDocument) : result.bookName;
-    const title = this.fallback(this.selectValue(bookDocument, source.book.bookName, true), resultTitle);
-    const resultAuthor = result.author.length > 0 ? result.author : this.genericBookAuthor(bookDocument);
-    const author = this.cleanAuthor(this.fallback(this.selectValue(bookDocument, source.book.author, true), resultAuthor));
-    const category = this.fallback(this.selectValue(bookDocument, source.book.category, true), result.category);
-    const description = this.selectValue(bookDocument, source.book.intro, true);
-    progress?.('正在读取章节目录', 0, 0);
-    let references = await this.parseToc(source, result.url, bookDocument, cancelToken);
+    let title = '';
+    let author = '';
+    let category = result.category;
+    let description = '';
+    let references: Array<ChapterReference> = new Array<ChapterReference>();
+    if (source.id === 'fanqie') {
+      const canonicalUrl = FanqieNative.canonical(result.url);
+      result.url = canonicalUrl;
+      const rawHtml = await this.requestRawText(canonicalUrl, source, cancelToken, undefined, 'NovelReader (HarmonyOS)');
+      if (FanqieNative.hasInitialState(rawHtml)) {
+        const detail = FanqieNative.parseDetail(rawHtml, canonicalUrl);
+        title = this.fallback(detail.bookName, result.bookName);
+        author = this.cleanAuthor(this.fallback(detail.author, result.author));
+        description = detail.intro;
+        progress?.('正在读取章节目录', 0, 0);
+        const catalog = await this.fanqieNativeCatalog(source, detail.bookId, detail.chapterTotal, cancelToken);
+        const useSession = !useCustomFanqie && FanqieWeb.enabled(this.context);
+        references = catalog.chapters.map((item: FanqieCatalogChapter): ChapterReference => {
+          const ref = new ChapterReference();
+          ref.bookId = item.bookId;
+          ref.title = item.title;
+          ref.url = item.url;
+          ref.useSession = useSession;
+          return ref;
+        });
+      } else {
+        const bookDocument = SimpleHtml.parse(rawHtml, canonicalUrl);
+        const resultTitle = result.bookName === '网址下载' ? this.genericBookTitle(bookDocument) : result.bookName;
+        title = this.fallback(this.selectValue(bookDocument, source.book.bookName, true), resultTitle);
+        const resultAuthor = result.author.length > 0 ? result.author : this.genericBookAuthor(bookDocument);
+        author = this.cleanAuthor(this.fallback(this.selectValue(bookDocument, source.book.author, true), resultAuthor));
+        category = this.fallback(this.selectValue(bookDocument, source.book.category, true), result.category);
+        description = this.selectValue(bookDocument, source.book.intro, true);
+        progress?.('正在读取章节目录', 0, 0);
+        references = await this.parseToc(source, canonicalUrl, bookDocument, cancelToken);
+        const bookId = FanqieNative.bookIdFromUrl(canonicalUrl);
+        const useSession = !useCustomFanqie && FanqieWeb.enabled(this.context);
+        references.forEach((ref: ChapterReference): void => {
+          ref.bookId = bookId;
+          ref.useSession = useSession;
+        });
+      }
+    } else {
+      const bookDocument = await this.requestDocument(result.url, source, '', false, cancelToken);
+      const resultTitle = result.bookName === '网址下载' ? this.genericBookTitle(bookDocument) : result.bookName;
+      title = this.fallback(this.selectValue(bookDocument, source.book.bookName, true), resultTitle);
+      const resultAuthor = result.author.length > 0 ? result.author : this.genericBookAuthor(bookDocument);
+      author = this.cleanAuthor(this.fallback(this.selectValue(bookDocument, source.book.author, true), resultAuthor));
+      category = this.fallback(this.selectValue(bookDocument, source.book.category, true), result.category);
+      description = this.selectValue(bookDocument, source.book.intro, true);
+      progress?.('正在读取章节目录', 0, 0);
+      references = await this.parseToc(source, result.url, bookDocument, cancelToken);
+    }
     if (references.length === 0) {
       throw new Error('书源没有返回章节目录');
     }
@@ -414,10 +541,22 @@ export class OnlineBookService {
       references.map((reference: ChapterReference): string => `${reference.url}|${reference.title}`)]);
     const downloadKey = OnlineDownloadState.key(identity);
     const snapshot = LibraryStore.load(this.context);
-    const existing = snapshot.books.find((book: BookRecord): boolean => book.downloadKey === downloadKey) ??
-      snapshot.books.find((book: BookRecord): boolean =>
+    const sameIdentity = snapshot.books.find((book: BookRecord): boolean => book.downloadKey === downloadKey);
+    const sameTitleAuthor = snapshot.books.find((book: BookRecord): boolean =>
       book.title.trim().toLowerCase() === title.trim().toLowerCase() &&
       book.author.trim().toLowerCase() === author.trim().toLowerCase());
+    // Isolate completed books from a different source or local import so old editions stay intact.
+    const differentOrigin = sameIdentity === undefined && sameTitleAuthor !== undefined &&
+      sameTitleAuthor.downloadComplete &&
+      (sameTitleAuthor.origin === undefined || sameTitleAuthor.origin.sourceId !== source.id);
+    const existing = sameIdentity ?? (differentOrigin ? undefined : sameTitleAuthor);
+    let displayTitle = title.length > 0 ? title : result.bookName;
+    if (differentOrigin) {
+      const candidateTitle = `${displayTitle}（${source.name}）`;
+      displayTitle = snapshot.books.some((book: BookRecord): boolean => book.title === candidateTitle) ?
+        `${displayTitle}（${source.name} · ${new Date().getHours()}:${String(new Date().getMinutes()).padStart(2, '0')}）` :
+        candidateTitle;
+    }
     let base:ChapterRecord[]=[]
     if(existing && existing.downloadComplete){
       if(!author || ['未知作者','未知','匿名','佚名'].includes(author) || existing.title.trim()!==title.trim() || existing.author.trim()!==author.trim())
@@ -442,7 +581,7 @@ export class OnlineBookService {
     const book = existing === undefined ? new BookRecord() : existing;
     book.id = id;
     if (book.syncId.length === 0) book.syncId = `online-${id}`;
-    book.title = title.length > 0 ? title : result.bookName;
+    book.title = displayTitle;
     book.author = author.length > 0 ? author : '未知作者';
     if (existing === undefined) book.category = '未分类';
     book.description = description;
@@ -677,10 +816,13 @@ export class OnlineBookService {
   private async searchSource(source: OnlineSource, keyword: string, cancelToken: OnlineDownloadCancelToken,
     onResults: OnlineSearchResults): Promise<Array<OnlineBookResult>> {
     if (source.id === 'fanqie') {
-      const config = Fanqie.load()
-      if (!config.search) return []
-      const response = await this.fanqieRequest(config, '/api/search?q=' + encodeURIComponent(keyword), cancelToken)
-      return Fanqie.results(response)
+      if (this.hasCustomFanqieEndpoint()) {
+        const config = Fanqie.load();
+        if (!config.search) return [];
+        const response = await this.fanqieRequest(config, '/api/search?q=' + encodeURIComponent(keyword), cancelToken);
+        return Fanqie.results(response);
+      }
+      return this.fanqieNativeSearch(source, keyword, cancelToken, onResults);
     }
     let url = OnlineRuleAdapter.buildSearchUrl(source.id, source.search.url, keyword);
     let body = '';
@@ -858,7 +1000,8 @@ export class OnlineBookService {
     cancelToken: OnlineDownloadCancelToken, cache: OnlineChapterCache,
     resumed: Array<ChapterRecord>, onChapter: (index: number, chapter: ChapterRecord) => void): Promise<Array<ChapterRecord>> {
     const contents = new Array<string>(references.length).fill('');
-    const workerCount = Math.max(1, Math.min(source.crawl.concurrency, references.length));
+    const usesFanqieSession = source.id === 'fanqie' && !this.hasCustomFanqieEndpoint() && FanqieWeb.enabled(this.context);
+    const workerCount = usesFanqieSession ? 1 : Math.max(1, Math.min(source.crawl.concurrency, references.length));
     let cursor = 0;
     let completed = 0;
     let failure: Error | undefined = undefined;
@@ -875,8 +1018,11 @@ export class OnlineBookService {
           return;
         }
         const reference = references[index];
-        const identity = JSON.stringify([source.id, reference.url, reference.title, source.chapter,
-          references[index + 1]?.url ?? '']);
+        const fanqieMode = source.id === 'fanqie' ?
+          (this.hasCustomFanqieEndpoint() ? 'custom' : (reference.useSession ? 'svip' : 'public')) : '';
+        const identity = fanqieMode.length > 0 ?
+          JSON.stringify([source.id, fanqieMode, reference.url, reference.title, source.chapter, references[index + 1]?.url ?? '']) :
+          JSON.stringify([source.id, reference.url, reference.title, source.chapter, references[index + 1]?.url ?? '']);
         let content = index < resumed.length ? resumed[index].content : await cache.read(identity);
         if (content.length === 0) {
           content = await this.downloadChapter(source, reference, workerToken, knownChapters);
@@ -909,7 +1055,10 @@ export class OnlineBookService {
     cancelToken: OnlineDownloadCancelToken = new OnlineDownloadCancelToken(),
     knownChapters: Set<string> = new Set<string>()): Promise<string> {
     if (source.id === 'fanqie') {
-      return this.fanqieChapter(Fanqie.load(), Fanqie.chapterId(reference.url), cancelToken)
+      if (this.hasCustomFanqieEndpoint()) {
+        return this.fanqieChapter(Fanqie.load(), Fanqie.chapterId(reference.url), cancelToken);
+      }
+      return this.fanqieNativeChapter(source, reference, cancelToken);
     }
     let lastError = '';
     for (let attempt = 0; attempt <= Math.max(0, source.crawl.maxRetries); attempt++) {
@@ -1024,6 +1173,149 @@ export class OnlineBookService {
   private async fanqieChapter(config: FanqieConfig, id: string, token: OnlineDownloadCancelToken): Promise<string> {
     const body = await this.fanqieRequest(config, '/reading/reader/batch_full/v?item_ids=' + id + '&epub=0', token)
     return Fanqie.text(body, id)
+  }
+
+  private async fanqieNativeSearch(source: OnlineSource, keyword: string, token: OnlineDownloadCancelToken,
+    onResults: OnlineSearchResults): Promise<Array<OnlineBookResult>> {
+    const baseUrl = source.search.url.length > 0 ? source.search.url :
+      'https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/';
+    const primaryHost = /^https?:\/\/([^/:]+)/i.exec(baseUrl)?.[1] ?? 'novel.snssdk.com';
+    const hosts: Array<string> = primaryHost === FanqieNative.SEARCH_HOST_FALLBACK ?
+      [primaryHost] : [primaryHost, FanqieNative.SEARCH_HOST_FALLBACK];
+    const books = new Array<OnlineBookResult>();
+    const seen = new Set<string>();
+    let offset = 0;
+    for (let page = 0; page < 3; page++) {
+      let parsed: FanqieSearchPage | undefined = undefined;
+      let lastError: Error | undefined = undefined;
+      for (let h = 0; h < hosts.length; h++) {
+        token.throwIfCancelled();
+        const host = hosts[h];
+        const endpoint = baseUrl.replace(primaryHost, host);
+        const sep = endpoint.indexOf('?') >= 0 ? '&' : '?';
+        const url = `${endpoint}${sep}aid=1967&offset=${offset}&q=${encodeURIComponent(keyword)}`;
+        try {
+          const text = await this.requestRawText(url, source, token, undefined, FanqieWeb.DESKTOP_UA, true);
+          parsed = FanqieNative.parseSearchResponse(text);
+          break;
+        } catch (error) {
+          token.throwIfCancelled();
+          lastError = error instanceof Error ? error : new Error(String(error));
+        }
+      }
+      if (parsed === undefined) {
+        if (books.length === 0) {
+          throw new Error(`番茄搜索暂不可用，请稍后重试（${lastError?.message ?? '网络异常'}）`);
+        }
+        return books;
+      }
+      const before = books.length;
+      for (let i = 0; i < parsed.results.length; i++) {
+        const item = parsed.results[i];
+        if (!seen.has(item.url)) {
+          seen.add(item.url);
+          books.push(item);
+        }
+      }
+      onResults(books.slice());
+      if (!parsed.hasMore || parsed.nextOffset <= offset || books.length === before) {
+        break;
+      }
+      offset = parsed.nextOffset;
+    }
+    return books;
+  }
+
+  private async fanqieNativeCatalog(source: OnlineSource, bookId: string, advertisedCount: number,
+    token: OnlineDownloadCancelToken): Promise<FanqieCatalog> {
+    const session = this.hasCustomFanqieEndpoint() ? undefined : FanqieWeb.session(this.context);
+    const url = FanqieNative.DIRECTORY + bookId;
+    const body = await this.requestRawText(url, source, token, session, FanqieWeb.DESKTOP_UA, false);
+    return FanqieNative.parseCatalog(bookId, body, advertisedCount);
+  }
+
+  private async fanqieNativeChapter(source: OnlineSource, reference: ChapterReference,
+    token: OnlineDownloadCancelToken): Promise<string> {
+    const session = reference.useSession ? FanqieWeb.session(this.context) : undefined;
+    const retries = Math.max(0, source.crawl.maxRetries);
+    let lastError = '';
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        token.throwIfCancelled();
+        if (attempt > 0) {
+          await this.delay(Math.max(600, source.crawl.minIntervalMillis) * attempt, token);
+        }
+        const html = await this.requestRawText(reference.url, source, token, session, FanqieWeb.DESKTOP_UA, false);
+        return FanqieNative.parseChapterHtml(html, reference.url, reference.bookId, reference.title, session !== undefined);
+      } catch (error) {
+        token.throwIfCancelled();
+        if (error instanceof OnlineHttpError && !error.retryable) {
+          throw error as OnlineHttpError;
+        }
+        lastError = error instanceof Error ? error.message : String(error);
+        if (lastError.indexOf('已锁定') >= 0 || lastError.indexOf('未知字符') >= 0 ||
+          lastError.indexOf('不同章节') >= 0 || lastError.indexOf('登录状态') >= 0 ||
+          lastError.indexOf('已全局停用') >= 0) {
+          throw new Error(lastError);
+        }
+      }
+    }
+    throw new Error(`${reference.title} 下载失败：${lastError}`);
+  }
+
+  private async requestRawText(url: string, source: OnlineSource, token: OnlineDownloadCancelToken,
+    session?: FanqieWebSession, userAgent: string = FanqieWeb.DESKTOP_UA,
+    searching: boolean = false): Promise<string> {
+    const retries = searching ? Math.min(1, source.crawl.maxRetries) : source.crawl.maxRetries;
+    const timeoutMillis = Math.max(1, searching ?
+      Math.min(source.crawl.timeoutMillis, this.searchOptions.requestTimeoutMillis) : source.crawl.timeoutMillis);
+    for (let attempt = 0; ; attempt++) {
+      await this.waitForSource(source, searching, token);
+      const header: Record<string, string> = {
+        'User-Agent': userAgent,
+        'Accept': 'text/html,application/xhtml+xml,application/json'
+      };
+      if (session !== undefined) {
+        header['Cookie'] = FanqieWeb.cookieHeader(session, source.id, url);
+      }
+      const request = http.createHttp();
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: header,
+        maxRedirects: session !== undefined || url.startsWith('https://fanqienovel.com/') ? 0 : 5,
+        usingCache: false,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: timeoutMillis,
+        readTimeout: timeoutMillis
+      };
+      try {
+        const response = await this.requestResponse(request, url, options, timeoutMillis, token);
+        token.throwIfCancelled();
+        if (response.responseCode === 429 || response.responseCode === 408 || response.responseCode >= 500) {
+          OnlineBookService.backoffUntil.set(source.id, Date.now() + Math.min(120000, 1000 * Math.pow(2, attempt)));
+          throw new OnlineHttpError(`HTTP ${response.responseCode}`, true);
+        }
+        if (response.responseCode < 200 || response.responseCode >= 400) {
+          throw new OnlineHttpError(`HTTP ${response.responseCode}`, false);
+        }
+        if (typeof response.result === 'string') {
+          return (response.result as string).replace(/^\uFEFF/, '');
+        }
+        const bytes = new Uint8Array(response.result as ArrayBuffer);
+        return util.TextDecoder.create('utf-8').decodeToString(bytes).replace(/^\uFEFF/, '');
+      } catch (error) {
+        token.throwIfCancelled();
+        if (error instanceof OnlineHttpError && (!error.retryable || attempt >= retries)) {
+          throw error as OnlineHttpError;
+        }
+        if (attempt >= retries) {
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+        await this.delay(Math.min(15000, 500 * Math.pow(2, attempt)), token);
+      } finally {
+        request.destroy();
+      }
+    }
   }
 
   async testFanqie(config: FanqieConfig, token: OnlineDownloadCancelToken): Promise<string> {

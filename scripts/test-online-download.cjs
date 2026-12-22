@@ -37,6 +37,7 @@ const coreFs = {
 const storage = new Map();
 global.AppStorage = { get: (key) => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) };
 let secret;
+const mockPrefs = new Map();
 const kits = {
   '@kit.AssetStoreKit': {asset:{
     Tag:{ALIAS:1,SECRET:2,RETURN_TYPE:3,ACCESSIBILITY:4,CONFLICT_RESOLUTION:5},
@@ -44,6 +45,28 @@ const kits = {
     querySync:()=>secret?[secret]:[],addSync:entry=>{secret=entry},removeSync:()=>{secret=undefined}
   }},
   '@kit.AbilityKit': {}, '@kit.BasicServicesKit': {},
+  '@kit.ArkData': {
+    preferences: {
+      getPreferencesSync: (_ctx, opts) => {
+        const name = (opts && opts.name) || 'default';
+        if (!mockPrefs.has(name)) mockPrefs.set(name, new Map());
+        const map = mockPrefs.get(name);
+        return {
+          getSync: (k, d) => (map.has(k) ? map.get(k) : d),
+          putSync: (k, v) => map.set(k, v),
+          flush: () => {}
+        };
+      }
+    }
+  },
+  '@kit.ArkWeb': {
+    webview: {
+      WebCookieManager: {
+        fetchCookieSync: () => '',
+        saveCookieAsync: async () => {}
+      }
+    }
+  },
   '@kit.ArkTS': { util: {
     TextDecoder: { create: (encoding) => ({ decodeWithStream: (bytes) => new TextDecoder().decode(bytes), decodeToString: (bytes) => new TextDecoder(encoding).decode(bytes) }) },
     TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } }
@@ -223,7 +246,6 @@ async function test(name, action) {
       assert.deepEqual(titles,['章节101','章节102']);
       const refs=await service.previewChapters(result,new OnlineDownloadCancelToken());
       assert.deepEqual(refs.map(r=>r.url),['https://fanqienovel.com/reader/101','https://fanqienovel.com/reader/102']);
-      await rejected(()=>service.downloadToLibrary(result),/配置正文接口/);
       assert.throws(()=>Fanqie.save({...config,endpoint:'http://unsafe.example'}));
       assert.throws(()=>Fanqie.text('{"101":{"preview":true,"content":"试读"}}','101'));
       assert.throws(()=>Fanqie.text('{"101":{"content":"错章"}}','102'));
@@ -248,6 +270,128 @@ async function test(name, action) {
       }
       Fanqie.clear();
       assert.equal(Fanqie.load().endpoint,'');
+    });
+
+    await test('Fanqie native: PUA decoding, inline image glyphs, SVIP cookie isolation and cache clear', async ({ context }) => {
+      const { Fanqie } = load(path.join(data, 'Fanqie'));
+      const { FanqieNative } = load(path.join(data, 'FanqieNative'));
+      const { FanqieWeb } = load(path.join(data, 'FanqieWeb'));
+      Fanqie.clear();
+      FanqieWeb.setEnabled(context, false);
+      FanqieWeb.setCookieProviderForTest(undefined);
+      const raw = JSON.parse(fs.readFileSync(path.join(root, 'entry/src/main/resources/rawfile/online_sources.json')));
+      const source = raw.find((s) => s.id === 'fanqie');
+      context.resourceManager.getRawFileContent = async () => new TextEncoder().encode(JSON.stringify([source]));
+      const service = new OnlineBookService(context);
+      assert.equal((await service.getSources())[0].searchable, true);
+
+      // PUA glyph + \ue82f + inline novel-pic image glyph checks
+      assert.equal(FanqieNative.decodeUnicode('\ue3e8\ue3e9\ue82f'), 'D在㳠');
+      assert.throws(() => FanqieNative.decodeUnicode('\ue3f6'), /未知字符/); // '_' unassigned
+      assert.equal(FanqieNative.glyph('https://p3.byteimg.com/novel-pic/17545bf43c11185ce69ebb516db74816~tplv.png'), '𡤫');
+      assert.equal(FanqieNative.glyph('https://p3.byteimg.com/novel-pic/aad03521991526745dcdb15505655a0c.png'), '兜');
+
+      // SVIP cookie strict isolation
+      const fakeSession = { cookies: () => 'sessionid=svip_ok' };
+      assert.equal(FanqieWeb.cookieHeader(fakeSession, 'fanqie', 'https://fanqienovel.com/reader/7294567356867546174'), 'sessionid=svip_ok');
+      assert.throws(() => FanqieWeb.cookieHeader(fakeSession, 'fanqie', 'https://evil.example.com/reader/7294567356867546174'), /仅限官网/);
+      assert.throws(() => FanqieWeb.cookieHeader(fakeSession, 'other', 'https://fanqienovel.com/reader/7294567356867546174'), /仅限官网/);
+      assert.throws(() => FanqieWeb.cookieHeader({ cookies: () => 'bad\ncookie' }, 'fanqie', 'https://fanqienovel.com/reader/7294567356867546174'), /无效/);
+
+      // Full native flow: bare book ID, SSR page, directory JSON with locked chapter & front matter, SVIP cookie download
+      const bookId = '7294567301045554191';
+      const ch1 = '7294567356867546174';
+      const ch2 = '7294567356867546175';
+      const ch3 = '7294567356867546176';
+      const byId = await service.resultForUrl(bookId, ['fanqie']);
+      assert.equal(byId.url, `https://fanqienovel.com/page/${bookId}`);
+
+      const seenRequests = [];
+      service.requestResponse = async (_, target, opts) => {
+        seenRequests.push({ target, header: opts.header, maxRedirects: opts.maxRedirects });
+        if (target.includes('/search/v1/')) {
+          return {
+            responseCode: 200, header: {},
+            result: JSON.stringify({
+              code: 0,
+              data: { ret_data: [{ book_data: [{ book_id: bookId, book_name: '西游记', author: '吴承恩' }] }], has_more: false, offset: 0 }
+            })
+          };
+        }
+        if (target === `https://fanqienovel.com/page/${bookId}`) {
+          const state = { page: { bookId, bookName: '西游记', author: '吴承恩', abstract: '名著', chapterTotal: 3 } };
+          return { responseCode: 200, header: {}, result: new TextEncoder().encode(`<script>window.__INITIAL_STATE__=${JSON.stringify(state)};</script>`).buffer };
+        }
+        if (target === `https://fanqienovel.com/api/reader/directory/detail?bookId=${bookId}`) {
+          const authed = Boolean(opts.header.Cookie);
+          const dir = {
+            code: 0,
+            data: {
+              allItemIds: [ch1, ch2, ch3],
+              chapterListWithVolume: [[
+                { itemId: ch1, title: '封面', realChapterOrder: 1, isChapterLock: false, needPay: 0 },
+                { itemId: ch2, title: '第一回', realChapterOrder: 2, isChapterLock: false, needPay: 0 },
+                { itemId: ch3, title: '第二回', realChapterOrder: 3, isChapterLock: !authed, needPay: authed ? 0 : 1 }
+              ]]
+            }
+          };
+          return { responseCode: 200, header: {}, result: new TextEncoder().encode(JSON.stringify(dir)).buffer };
+        }
+        if (target === `https://fanqienovel.com/reader/${ch2}` || target === `https://fanqienovel.com/reader/${ch3}`) {
+          const itemId = target.endsWith(ch2) ? ch2 : ch3;
+          const title = itemId === ch2 ? '第一回' : '第二回';
+          const content = '<p>\ue3e9\ue3e8滴\ue82f<img src="https://p3.byteimg.com/novel-pic/17545bf43c11185ce69ebb516db74816.png">正文测试</p>';
+          const state = {
+            reader: {
+              chapterData: {
+                itemId, bookId, title, content, chapterWordNumber: 9,
+                isChapterLock: false, needPay: 0, isPreview: false, isTrial: false
+              }
+            }
+          };
+          return { responseCode: 200, header: {}, result: new TextEncoder().encode(`<script>window.__INITIAL_STATE__=${JSON.stringify(state)}</script>`).buffer };
+        }
+        return { responseCode: 404, header: {}, result: new ArrayBuffer(0) };
+      };
+
+      const searchHits = await service.searchSelected('西游记', ['fanqie']);
+      assert.equal(searchHits.length, 1);
+      assert.equal(searchHits[0].url, `https://fanqienovel.com/page/${bookId}`);
+
+      // Public mode: 1 frontMatter skipped, 1 readable, 1 locked
+      const pubPreview = await service.previewDetail(byId, new OnlineDownloadCancelToken());
+      assert.equal(pubPreview.frontMatter, 1);
+      assert.equal(pubPreview.locked, 1);
+      assert.deepEqual(pubPreview.chapters.map((c) => c.title), ['第一回']);
+
+      // Enable SVIP web login: both chapters unlocked, cookies only on exact directory/reader URLs with maxRedirects=0
+      FanqieWeb.setCookieProviderForTest(() => 'sessionid=svip_test_cookie');
+      FanqieWeb.setEnabled(context, true);
+      const svipPreview = await service.previewDetail(byId, new OnlineDownloadCancelToken());
+      assert.equal(svipPreview.locked, 0);
+      assert.deepEqual(svipPreview.chapters.map((c) => c.title), ['第一回', '第二回']);
+
+      const book = await service.downloadToLibrary(byId, 'txt');
+      assert.equal(book.downloadComplete, true);
+      const savedChapters = LibraryStore.loadChapters(book);
+      assert.equal(savedChapters.length, 2);
+      assert.equal(savedChapters[0].content, '在D滴㳠𡤫正文测试');
+
+      for (const req of seenRequests) {
+        if (req.header.Cookie) {
+          assert.equal(FanqieWeb.isAllowedEndpoint(req.target), true);
+          assert.equal(req.maxRedirects, 0);
+        }
+      }
+
+      // OnlineChapterCache stats & clear
+      const cache = new OnlineChapterCache(context);
+      assert.ok(cache.stats().entries >= 2);
+      const cleared = cache.clear();
+      assert.ok(cleared.entries >= 2);
+      assert.equal(cache.stats().entries, 0);
+      FanqieWeb.setEnabled(context, false);
+      FanqieWeb.setCookieProviderForTest(undefined);
     });
     await test('first chapter is readable before completion; progress and notes survive appends', async ({ service, context, result }) => {
       let firstReadable = false;

@@ -410,6 +410,26 @@ export class WebDavSyncService {
       snapshot.userName = manifest.profile.name;
       snapshot.profileUpdatedAt = manifest.profile.nameUpdatedAt;
     }
+    if (manifest.profile !== undefined && manifest.profile.avatarUpdatedAt > snapshot.avatarUpdatedAt) {
+      const remoteHash = manifest.profile.avatarHash ?? '';
+      if (remoteHash.length === 0) {
+        snapshot.avatarPath = '';
+        snapshot.avatarHash = '';
+        snapshot.avatarUpdatedAt = manifest.profile.avatarUpdatedAt;
+        LibraryStore.deleteRecursively(`${this.context.filesDir}/avatars`);
+      } else if (remoteHash !== snapshot.avatarHash || snapshot.avatarPath.length === 0 || !fs.accessSync(snapshot.avatarPath)) {
+        const avatarBytes = await client.get(`${SYNC_ROOT}avatars/${remoteHash}`);
+        if (avatarBytes !== undefined && avatarBytes.length > 0) {
+          const avatarDir = `${this.context.filesDir}/avatars`;
+          LibraryStore.ensureDirectory(avatarDir);
+          const localAvatar = `${avatarDir}/avatar_${remoteHash.substring(0, 12)}.img`;
+          this.writeBytes(localAvatar, avatarBytes);
+          snapshot.avatarPath = localAvatar;
+          snapshot.avatarHash = remoteHash;
+          snapshot.avatarUpdatedAt = manifest.profile.avatarUpdatedAt;
+        }
+      }
+    }
     for (let index = 0; index < manifest.books.length; index++) {
       const remote = manifest.books[index];
       if (this.isDeleted(snapshot, 'book', remote.syncId, remote.updatedAt)) {
@@ -450,8 +470,27 @@ export class WebDavSyncService {
     manifest.updatedAt = Date.now();
     manifest.profile.name = snapshot.userName;
     manifest.profile.nameUpdatedAt = snapshot.profileUpdatedAt;
-    manifest.profile.avatarHash = previous.profile.avatarHash;
-    manifest.profile.avatarUpdatedAt = previous.profile.avatarUpdatedAt;
+    if (snapshot.avatarUpdatedAt >= previous.profile.avatarUpdatedAt) {
+      if (snapshot.avatarHash.length > 0 && snapshot.avatarPath.length > 0 && fs.accessSync(snapshot.avatarPath)) {
+        const remoteAvatarPath = `${SYNC_ROOT}avatars/${snapshot.avatarHash}`;
+        if (!(await client.exists(remoteAvatarPath))) {
+          const stat = fs.statSync(snapshot.avatarPath);
+          const buffer = new ArrayBuffer(stat.size);
+          const file = fs.openSync(snapshot.avatarPath, fs.OpenMode.READ_ONLY);
+          try {
+            fs.readSync(file.fd, buffer);
+          } finally {
+            fs.closeSync(file);
+          }
+          await client.putAtomic(remoteAvatarPath, new Uint8Array(buffer));
+        }
+      }
+      manifest.profile.avatarHash = snapshot.avatarHash;
+      manifest.profile.avatarUpdatedAt = snapshot.avatarUpdatedAt;
+    } else {
+      manifest.profile.avatarHash = previous.profile.avatarHash;
+      manifest.profile.avatarUpdatedAt = previous.profile.avatarUpdatedAt;
+    }
     manifest.readerSettings.updatedAt = snapshot.settingsUpdatedAt;
     manifest.readerSettings.textSizeSp = snapshot.settings.textSize;
     manifest.readerSettings.lineSpacingMultiplier = snapshot.settings.lineHeight;

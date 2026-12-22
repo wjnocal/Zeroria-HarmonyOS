@@ -36,7 +36,7 @@ export class BookImporter {
           const content = BookImporter.decodeTextFile(originalPath);
           parsed = TxtParser.parse(content, fileName);
         } else {
-          parsed = await EpubParser.parse(originalPath, `${bookDir}/epub_extract`, fileName);
+          parsed = await EpubParser.parse(originalPath, `${bookDir}/epub_extract`, fileName, `${bookDir}/media`);
         }
 
         const existing = snapshot.books.find((item: BookRecord): boolean =>
@@ -47,7 +47,7 @@ export class BookImporter {
           if (OnlineDownloadManager.shared().isRunning()) {
             throw new Error('已有下载任务，请先完成或取消下载，再替换同名书籍');
           }
-          BookImporter.updateExistingBook(context, existing, parsed, originalPath, extension);
+          BookImporter.updateExistingBook(context, existing, parsed, originalPath, extension, `${bookDir}/media`);
           LibraryStore.deleteBookFiles(context, bookId);
           result.updatedCount++;
           continue;
@@ -62,6 +62,9 @@ export class BookImporter {
         book.author = parsed.author;
         book.description = parsed.description;
         book.fileType = parsed.fileType;
+        if (parsed.coverPath.length > 0) {
+          book.coverPath = parsed.coverPath;
+        }
         book.originalFilePath = originalPath;
         book.chapterFilePath = chapterFilePath;
         book.totalChapters = parsed.chapters.length;
@@ -81,12 +84,31 @@ export class BookImporter {
   }
 
   private static updateExistingBook(context: common.UIAbilityContext, book: BookRecord, parsed: ParsedBook,
-    importedPath: string, extension: string): void {
+    importedPath: string, extension: string, sourceMediaDir: string = ''): void {
     const directory = LibraryStore.bookDirectory(context, book.id);
     const chapterPath = book.chapterFilePath === undefined || book.chapterFilePath.length === 0 ?
       `${directory}/chapters.json` : book.chapterFilePath;
     const originalPath = `${directory}/original.${extension}`;
     fs.copyFileSync(importedPath, originalPath);
+    const targetMediaDir = `${directory}/media`;
+    if (sourceMediaDir.length > 0 && fs.accessSync(sourceMediaDir)) {
+      LibraryStore.deleteRecursively(targetMediaDir);
+      LibraryStore.ensureDirectory(targetMediaDir);
+      const files = fs.listFileSync(sourceMediaDir);
+      for (let i = 0; i < files.length; i++) {
+        fs.copyFileSync(`${sourceMediaDir}/${files[i]}`, `${targetMediaDir}/${files[i]}`);
+      }
+      parsed.chapters.forEach((chapter): void => {
+        if (chapter.content.startsWith(`image:${sourceMediaDir}/`)) {
+          chapter.content = `image:${targetMediaDir}/${chapter.content.substring(`image:${sourceMediaDir}/`.length)}`;
+        }
+      });
+      if (parsed.coverPath.startsWith(`${sourceMediaDir}/`)) {
+        book.coverPath = `${targetMediaDir}/${parsed.coverPath.substring(`${sourceMediaDir}/`.length)}`;
+      }
+    } else if (parsed.coverPath.length > 0) {
+      book.coverPath = parsed.coverPath;
+    }
     LibraryStore.saveChapters(chapterPath, parsed.chapters);
     const now = Date.now();
     book.title = parsed.title;

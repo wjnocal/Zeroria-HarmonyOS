@@ -341,10 +341,23 @@ export struct Plaza {
       Column(){ Jacket({bid:this.featured.id,title:this.featured.title,remote:this.featured.cover || ''}) }.width(86).height(120)
       Text(this.featured.title).fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text_primary'))
       Text(this.featured.author+' · '+this.featured.category).fontColor($r('app.color.ui_text_secondary'))
-      Button('在线搜这本书').width('100%').height(48).backgroundColor(this.accent).onClick(()=>{
-        this.showing=false
-        this.onSearch(this.featured.title)
-      })
+      if (this.fanqie) {
+        Button('查看目录与下载').width('100%').height(48).backgroundColor(this.accent).onClick(()=>{
+          this.showing=false
+          this.onSearch(FQ_SITE+'/page/'+this.featured.id)
+        })
+        Button('在线搜这本书').width('100%').height(44)
+          .fontColor($r('app.color.ui_text_primary'))
+          .backgroundColor($r('app.color.ui_surface_button')).onClick(()=>{
+          this.showing=false
+          this.onSearch(this.featured.title)
+        })
+      } else {
+        Button('在线搜这本书').width('100%').height(48).backgroundColor(this.accent).onClick(()=>{
+          this.showing=false
+          this.onSearch(this.featured.title)
+        })
+      }
       Text(this.fanqie?'到番茄查看作品 ↗':'到起点查看作品 ↗').fontColor(this.accent).onClick(()=>{
         this.showing=false
         this.open(this.fanqie ? FQ_SITE+'/page/'+this.featured.id : 'https://m.'+this.host()+'/book/'+this.featured.id+'/')

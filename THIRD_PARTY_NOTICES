@@ -1,0 +1,26 @@
+Zeroria · HarmonyOS 第三方声明
+
+第三方作品由各自权利人授权。下列许可文件随安装包提供，可在应用内「开源说明」中查阅。
+
+书源规则
+
+部分在线书源规则参考并适配自 freeok/so-novel（GNU AGPL v3）。所参考版本为 76150db，项目对照上游更新了部分字段、选择器和请求间隔，并对鸿蒙版的配置格式、站点地址及抓取策略作了调整。
+https://github.com/freeok/so-novel/tree/76150dbd2827b4de97cde83cffb3ee367bc9be3a/bundle/rules
+上游许可 https://github.com/freeok/so-novel/blob/76150dbd2827b4de97cde83cffb3ee367bc9be3a/LICENSE
+本地配置见 entry/src/main/resources/rawfile/online_sources.json。AGPL 第 3 版全文见 LICENSE。
+
+开发与测试组件
+
+以下开发与测试依赖适用 Apache License 2.0。许可全文见 Apache-2.0.txt。
+
+• @ohos/hypium 1.0.25（OpenHarmony 单元测试框架）
+• @ohos/hamock 1.0.0（OpenHarmony Mock 工具库）
+  https://gitee.com/openharmony/testfwk_arkxtest
+
+系统框架与运行环境
+
+应用在运行时调用 HarmonyOS 系统提供的 ArkUI、ArkTS、ArkWeb、NetworkKit、CoreFileKit、UIDesignKit、BackgroundTasksKit、AssetStoreKit 等系统能力，相关接口与运行环境归各自权利人所有并适用其对应条款。
+
+图书和服务
+
+示例内容、排行榜数据、网站内容、书籍、封面和各平台标识不因应用开源而获得新的授权。请尊重相关权利人的权利及服务条款。

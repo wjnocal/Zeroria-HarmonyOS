@@ -130,6 +130,9 @@ export class LibraryStore {
     if (snapshot.bookshelfSortMode === undefined || snapshot.bookshelfSortMode < 0 ||
       snapshot.bookshelfSortMode > 2) snapshot.bookshelfSortMode = 0;
     if (snapshot.userName === undefined || snapshot.userName.trim().length === 0) snapshot.userName = '默认用户';
+    if (snapshot.avatarPath === undefined) snapshot.avatarPath = '';
+    if (snapshot.avatarHash === undefined) snapshot.avatarHash = '';
+    if (snapshot.avatarUpdatedAt === undefined) snapshot.avatarUpdatedAt = 0;
     return snapshot;
   }
 

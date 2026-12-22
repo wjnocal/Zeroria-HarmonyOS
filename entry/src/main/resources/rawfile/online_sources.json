@@ -4,12 +4,12 @@
     "name": "番茄小说",
     "baseUrl": "https://fanqienovel.com/",
     "enabled": true,
-    "comment": "粘贴作品详情链接预览目录，下载需在「我的」配置兼容接口",
-    "search": { "disabled": true },
+    "comment": "默认公开章节，网页登录后对所有番茄小说生效，锁定和试读章节不收录",
+    "search": { "url": "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/", "result": "ret_data", "minIntervalMillis": 550 },
     "book": { "bookName": "h1", "author": ".author-name-text", "intro": ".page-abstract-content" },
     "toc": { "item": ".chapter-item a.chapter-item-title" },
-    "chapter": {},
-    "crawl": { "concurrency": 2, "maxRetries": 0 }
+    "chapter": { "title": "title", "content": "chapterData" },
+    "crawl": { "timeoutMillis": 15000, "minIntervalMillis": 650, "maxIntervalMillis": 1050, "maxRetries": 1, "concurrency": 2 }
   },
   {
     "id": "xbiqugu",

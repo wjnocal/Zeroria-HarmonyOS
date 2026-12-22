@@ -10,64 +10,289 @@ class ManifestItem {
   properties: string = '';
 }
 
+class ComicPageCandidate {
+  title: string = '';
+  content: string = '';
+  isImage: boolean = false;
+  sourcePath: string = '';
+  isProse: boolean = false;
+}
+
 export class EpubParser {
-  static async parse(epubPath: string, extractDir: string, fallbackTitle: string): Promise<ParsedBook> {
+  static async parse(epubPath: string, extractDir: string, fallbackTitle: string,
+    mediaDir: string = ''): Promise<ParsedBook> {
     LibraryStore.deleteRecursively(extractDir);
     LibraryStore.ensureDirectory(extractDir);
     await zlib.decompressFile(epubPath, extractDir);
 
     try {
-      const container = fs.readTextSync(`${extractDir}/META-INF/container.xml`);
-      const rootFile = EpubParser.firstAttribute(container, 'rootfile', 'full-path');
-      if (rootFile.length === 0) {
-        throw new Error('EPUB 缺少 OPF 路径');
-      }
-
-      const opfPath = EpubParser.normalizePath(rootFile);
-      const opf = fs.readTextSync(`${extractDir}/${opfPath}`);
-      const basePath = EpubParser.parentPath(opfPath);
-      const manifest = EpubParser.readManifest(opf);
-      const tocTitles = EpubParser.readTocTitles(extractDir, basePath, manifest);
-
-      const parsed = new ParsedBook();
-      parsed.title = EpubParser.firstTagText(opf, 'dc:title', EpubParser.stripExtension(fallbackTitle));
-      parsed.author = EpubParser.firstTagText(opf, 'dc:creator', '本地 EPUB');
-      parsed.description = EpubParser.firstTagText(opf, 'dc:description', '');
-      parsed.fileType = 'epub';
-
-      const spinePattern = /<itemref\b[^>]*>/gi;
-      let spineMatch: RegExpExecArray | null = spinePattern.exec(opf);
-      let chapterNumber = 1;
-      while (spineMatch !== null) {
-        const idRef = EpubParser.attribute(spineMatch[0], 'idref');
-        const item = EpubParser.findManifestItem(manifest, idRef);
-        if (item !== undefined && item.href.length > 0) {
-          const relativePath = EpubParser.normalizeHref(`${basePath}${item.href}`);
-          try {
-            const html = fs.readTextSync(`${extractDir}/${relativePath}`);
-            let title = tocTitles.get(EpubParser.normalizeHref(item.href));
-            if (title === undefined || title.length === 0) {
-              title = EpubParser.firstHeading(html, `第 ${chapterNumber} 章`);
-            }
-            const content = EpubParser.removeLeadingTitle(EpubParser.htmlToText(html), title);
-            if (content.length > 0) {
-              parsed.chapters.push(new ChapterRecord(title, content));
-              chapterNumber++;
-            }
-          } catch (error) {
-            // Ignore missing optional spine items and keep importing readable chapters.
-          }
-        }
-        spineMatch = spinePattern.exec(opf);
-      }
-
-      if (parsed.chapters.length === 0) {
-        throw new Error('EPUB 没有可读取的章节');
-      }
-      return parsed;
+      return EpubParser.parseExtractedDirectory(extractDir, fallbackTitle, mediaDir);
     } finally {
       LibraryStore.deleteRecursively(extractDir);
     }
+  }
+
+  static parseExtractedDirectory(extractDir: string, fallbackTitle: string,
+    mediaDir: string = ''): ParsedBook {
+    const container = fs.readTextSync(`${extractDir}/META-INF/container.xml`);
+    const rootFile = EpubParser.firstAttribute(container, 'rootfile', 'full-path');
+    if (rootFile.length === 0) {
+      throw new Error('EPUB 缺少 OPF 路径');
+    }
+
+    const opfPath = EpubParser.normalizePath(rootFile);
+    const opf = fs.readTextSync(`${extractDir}/${opfPath}`);
+    const basePath = EpubParser.parentPath(opfPath);
+    const manifest = EpubParser.readManifest(opf);
+    const tocTitles = EpubParser.readTocTitles(extractDir, basePath, manifest);
+
+    const parsed = new ParsedBook();
+    parsed.title = EpubParser.firstTagText(opf, 'dc:title', EpubParser.stripExtension(fallbackTitle));
+    parsed.author = EpubParser.firstTagText(opf, 'dc:creator', '本地 EPUB');
+    parsed.description = EpubParser.firstTagText(opf, 'dc:description', '');
+    parsed.fileType = 'epub';
+
+    const textChapters = new Array<ChapterRecord>();
+    const comicCandidates = new Array<ComicPageCandidate>();
+    let illustrated = 0;
+    let prose = 0;
+    let imageCount = 0;
+    let firstImage = '';
+
+    const spinePattern = /<itemref\b[^>]*>/gi;
+    let spineMatch: RegExpExecArray | null = spinePattern.exec(opf);
+    let chapterNumber = 1;
+    while (spineMatch !== null) {
+      const idRef = EpubParser.attribute(spineMatch[0], 'idref');
+      const item = EpubParser.findManifestItem(manifest, idRef);
+      if (item !== undefined && item.href.length > 0) {
+        const relativePath = EpubParser.resolveSafeRelative(extractDir, basePath, item.href);
+        if (relativePath.length > 0) {
+          const tocLabel = tocTitles.get(EpubParser.normalizeHref(item.href)) ?? '';
+          const images = new Array<string>();
+          let html = '';
+          if (EpubParser.isRasterPath(relativePath)) {
+            images.push(relativePath);
+          } else {
+            try {
+              html = fs.readTextSync(`${extractDir}/${relativePath}`);
+              const itemParent = EpubParser.parentPath(relativePath);
+              const extractedImages = EpubParser.extractImageRefs(html, extractDir, itemParent);
+              extractedImages.forEach((imgPath: string): void => {
+                images.push(imgPath);
+              });
+            } catch (_) {
+              // Ignore missing optional spine items and keep importing readable chapters.
+            }
+          }
+
+          let title = tocLabel;
+          if (title.length === 0) {
+            title = html.length > 0 ? EpubParser.firstHeading(html, `第 ${chapterNumber} 章`) : `第 ${chapterNumber} 章`;
+          }
+          const content = html.length > 0 ? EpubParser.removeLeadingTitle(EpubParser.htmlToText(html), title) : '';
+          if (content.length > 0) {
+            textChapters.push(new ChapterRecord(title, content));
+            chapterNumber++;
+            if (content.length > 180) {
+              prose++;
+            }
+            if (content !== title && !/^\d+$/.test(content)) {
+              const textCandidate = new ComicPageCandidate();
+              textCandidate.title = title;
+              textCandidate.content = content;
+              textCandidate.isImage = false;
+              textCandidate.isProse = true;
+              comicCandidates.push(textCandidate);
+            }
+          }
+          if (images.length > 0) {
+            illustrated++;
+          }
+          for (let imgIdx = 0; imgIdx < images.length; imgIdx++) {
+            const imgPath = images[imgIdx];
+            imageCount++;
+            if (firstImage.length === 0) {
+              firstImage = imgPath;
+            }
+            const pageNumber = comicCandidates.length + 1;
+            const pageTitle = tocLabel.length > 0 ? `第 ${pageNumber} 页 · ${tocLabel}` : `第 ${pageNumber} 页`;
+            const imageCandidate = new ComicPageCandidate();
+            imageCandidate.title = pageTitle;
+            imageCandidate.isImage = true;
+            imageCandidate.sourcePath = imgPath;
+            comicCandidates.push(imageCandidate);
+          }
+        }
+      }
+      spineMatch = spinePattern.exec(opf);
+    }
+
+    const coverRelative = EpubParser.findCoverRelativePath(opf, manifest, extractDir, basePath);
+    const effectiveMediaDir = mediaDir.length > 0 ? mediaDir : '';
+    if (effectiveMediaDir.length > 0 && coverRelative.length > 0) {
+      parsed.coverPath = EpubParser.copyMediaFile(extractDir, coverRelative, effectiveMediaDir, 'cover');
+    }
+
+    // Ordinary novels often have a cover and a few illustrations; require image-led ratio for comic mode.
+    const imageLed = imageCount >= 2 && imageCount > prose * 3 &&
+      (illustrated >= textChapters.length || imageCount >= textChapters.length * 2);
+    if (imageCount > 0 && (textChapters.length === 0 || imageLed)) {
+      parsed.fileType = 'epub-comic';
+      if (effectiveMediaDir.length > 0) {
+        LibraryStore.ensureDirectory(effectiveMediaDir);
+      }
+      for (let i = 0; i < comicCandidates.length; i++) {
+        const candidate = comicCandidates[i];
+        if (candidate.isImage) {
+          let storedPath = candidate.sourcePath;
+          if (effectiveMediaDir.length > 0) {
+            const prefix = `page_${String(i + 1).padStart(4, '0')}`;
+            const copied = EpubParser.copyMediaFile(extractDir, candidate.sourcePath, effectiveMediaDir, prefix);
+            if (copied.length > 0) {
+              storedPath = copied;
+            }
+          }
+          parsed.chapters.push(new ChapterRecord(candidate.title, `image:${storedPath}`));
+        } else {
+          parsed.chapters.push(new ChapterRecord(candidate.title, `text:${candidate.content}`));
+        }
+      }
+      if (parsed.coverPath.length === 0 && effectiveMediaDir.length > 0 && firstImage.length > 0) {
+        parsed.coverPath = EpubParser.copyMediaFile(extractDir, firstImage, effectiveMediaDir, 'cover');
+      }
+    } else {
+      parsed.chapters = textChapters;
+    }
+
+    if (parsed.chapters.length === 0) {
+      throw new Error('EPUB 没有可读取的章节');
+    }
+    return parsed;
+  }
+
+  private static isRasterPath(path: string): boolean {
+    return /\.(?:jpe?g|png|webp|gif|bmp|avif)$/i.test(path);
+  }
+
+  private static extensionOf(path: string): string {
+    const match = /\.(jpe?g|png|webp|gif|bmp|avif)$/i.exec(path);
+    return match === null ? '.img' : `.${match[1].toLowerCase()}`;
+  }
+
+  private static copyMediaFile(extractDir: string, relativeSource: string, mediaDir: string, baseName: string): string {
+    try {
+      const sourceFull = `${extractDir}/${relativeSource}`;
+      const stat = fs.statSync(sourceFull);
+      if (stat.isDirectory() || stat.size <= 0 || stat.size > 32 * 1024 * 1024) {
+        return '';
+      }
+      LibraryStore.ensureDirectory(mediaDir);
+      const targetPath = `${mediaDir}/${baseName}${EpubParser.extensionOf(relativeSource)}`;
+      fs.copyFileSync(sourceFull, targetPath);
+      return targetPath;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  private static resolveSafeRelative(extractDir: string, base: string, ref: string): string {
+    if (!ref || ref.startsWith('//') || ref.indexOf(':') >= 0) {
+      return '';
+    }
+    const raw = ref.split(/[?#]/)[0];
+    if (raw.length === 0) {
+      return '';
+    }
+    const candidates = new Array<string>();
+    try {
+      candidates.push(decodeURIComponent(raw.replace(/\+/g, '%2B')));
+    } catch (_) {
+      // Fallback to raw path.
+    }
+    candidates.push(raw);
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      const joined = candidate.startsWith('/') ? candidate : `${base}${candidate}`;
+      const normalized = EpubParser.normalizeStrictPath(joined);
+      if (normalized.length > 0 && fs.accessSync(`${extractDir}/${normalized}`)) {
+        return normalized;
+      }
+    }
+    return '';
+  }
+
+  private static normalizeStrictPath(path: string): string {
+    const segments = path.replace(/\\/g, '/').split('/');
+    const output = new Array<string>();
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i];
+      if (segment.length === 0 || segment === '.') {
+        continue;
+      }
+      if (segment === '..') {
+        if (output.length === 0) {
+          return '';
+        }
+        output.pop();
+      } else {
+        output.push(segment);
+      }
+    }
+    return output.join('/');
+  }
+
+  private static extractImageRefs(html: string, extractDir: string, parentDir: string): Array<string> {
+    const results = new Array<string>();
+    const tagPattern = /<(?:img|image|[a-z0-9_-]+:image|object)\b[^>]*>/gi;
+    let match: RegExpExecArray | null = tagPattern.exec(html);
+    while (match !== null) {
+      const tag = match[0];
+      let ref = EpubParser.attribute(tag, 'src');
+      if (ref.length === 0) ref = EpubParser.attribute(tag, 'xlink:href');
+      if (ref.length === 0) ref = EpubParser.attribute(tag, 'href');
+      if (ref.length === 0) ref = EpubParser.attribute(tag, 'data');
+      const resolved = EpubParser.resolveSafeRelative(extractDir, parentDir, ref);
+      if (resolved.length > 0 && EpubParser.isRasterPath(resolved)) {
+        results.push(resolved);
+      }
+      match = tagPattern.exec(html);
+    }
+    return results;
+  }
+
+  private static findCoverRelativePath(opf: string, manifest: Array<ManifestItem>,
+    extractDir: string, basePath: string): string {
+    let coverId = '';
+    const metaPattern = /<meta\b[^>]*>/gi;
+    let metaMatch: RegExpExecArray | null = metaPattern.exec(opf);
+    while (metaMatch !== null) {
+      if (EpubParser.attribute(metaMatch[0], 'name').toLowerCase() === 'cover') {
+        coverId = EpubParser.attribute(metaMatch[0], 'content');
+        break;
+      }
+      metaMatch = metaPattern.exec(opf);
+    }
+    for (let i = 0; i < manifest.length; i++) {
+      const item = manifest[i];
+      if (item.href.length === 0) continue;
+      if ((coverId.length > 0 && item.id === coverId) || item.properties.indexOf('cover-image') >= 0) {
+        const resolved = EpubParser.resolveSafeRelative(extractDir, basePath, item.href);
+        if (resolved.length > 0 && EpubParser.isRasterPath(resolved)) {
+          return resolved;
+        }
+      }
+    }
+    for (let i = 0; i < manifest.length; i++) {
+      const item = manifest[i];
+      if (item.mediaType.startsWith('image/') && item.href.length > 0) {
+        const resolved = EpubParser.resolveSafeRelative(extractDir, basePath, item.href);
+        if (resolved.length > 0 && EpubParser.isRasterPath(resolved)) {
+          return resolved;
+        }
+      }
+    }
+    return '';
   }
 
   private static readManifest(opf: string): Array<ManifestItem> {
@@ -144,7 +369,7 @@ export class EpubParser {
   }
 
   private static attribute(tag: string, name: string): string {
-    const pattern = new RegExp(`${name}\\s*=\\s*(["'])(.*?)\\1`, 'i');
+    const pattern = new RegExp(`(?:^|[\\s])${name}\\s*=\\s*(["'])(.*?)\\1`, 'i');
     const match = pattern.exec(tag);
     return match === null ? '' : EpubParser.decodeEntities(match[2]);
   }
