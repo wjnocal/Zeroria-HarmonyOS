@@ -7,6 +7,7 @@ import { OnboardingOverlay } from '../components/OnboardingOverlay';
 import { OpenSourcePanel } from '../components/OpenSourcePanel';
 import { FanqieWeb } from '../data/FanqieWeb';
 import { OnboardingManager, OnboardingStepInfo } from '../data/OnboardingManager';
+import { ScrollChapterLogic } from '../data/ScrollChapterLogic';
 import { CacheSummary, OnlineChapterCache } from '../data/OnlineChapterCache';
 import { fileIo as fs, hash, picker } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
@@ -181,9 +182,15 @@ struct Index {
   private pageTouchCurrentX: number = 0;
   private pageTouchStartedAt: number = 0;
   private readerSessionStartedAt: number = 0;
-  private nextBoundary:number = 0
-  private catalogScroller:Scroller = new Scroller()
-  private advancing:boolean = false
+  private nextBoundary: number = 0;
+  private catalogScroller: Scroller = new Scroller();
+  private advancing: boolean = false;
+  private pendingScrollToBottom: boolean = false;
+  private scrollRetreatCooldownUntil: number = 0;
+  private lastScrollY: number = 0;
+  private scrollPullTracking: boolean = false;
+  private scrollPullStartY: number = 0;
+  private scrollPullStartOffset: number = 0;
   private readerScroller: Scroller = new Scroller();
   private pagedTextControllers: Map<string, TextController> = new Map<string, TextController>();
   private paragraphTextControllers: Map<number, TextController> = new Map<number, TextController>();
@@ -2117,24 +2124,97 @@ struct Index {
     }, 185);
   }
 
-  private advanceScroll():void {
-    if (this.advancing || this.page!=='reader' || this.readerReadMode!==1 || this.showCatalog || this.readerSelectionStart>=0) return
-    const offset = this.readerScroller.currentOffset()?.yOffset ?? 0
-    if (this.nextBoundary<=0 || offset<this.nextBoundary || this.chapterIndex+1>=this.chapters.length) return
-    const remaining=offset-this.nextBoundary
-    this.advancing=true
-    this.nextBoundary=0
-    this.changeChapter(this.chapterIndex+1)
-    const id=this.currentBookId
-    const chapter=this.chapterIndex
-    setTimeout(()=>{
-      if(this.page==='reader' && this.readerReadMode===1 && this.currentBookId===id && this.chapterIndex===chapter){
-        this.readerScroller.scrollTo({xOffset:0,yOffset:remaining})
-        this.updateScrollOffset()
-        this.persistProgress()
+  private advanceScroll(deltaY: number = 1): void {
+    if (this.advancing || this.pendingScrollToBottom || Date.now() < this.scrollRetreatCooldownUntil ||
+      this.page !== 'reader' || this.readerReadMode !== 1 || this.showCatalog || this.showSettings ||
+      this.noteEditorVisible || this.readerSelectionStart >= 0) {
+      return;
+    }
+    const offset = this.readerScroller.currentOffset()?.yOffset ?? 0;
+    if (!ScrollChapterLogic.shouldAdvance(offset, this.nextBoundary, deltaY, this.chapterIndex, this.chapters.length)) {
+      return;
+    }
+    const remaining = offset - this.nextBoundary;
+    this.advancing = true;
+    this.nextBoundary = 0;
+    this.changeChapter(this.chapterIndex + 1);
+    const id = this.currentBookId;
+    const chapter = this.chapterIndex;
+    setTimeout((): void => {
+      if (this.page === 'reader' && this.readerReadMode === 1 && this.currentBookId === id && this.chapterIndex === chapter) {
+        this.readerScroller.scrollTo({ xOffset: 0, yOffset: remaining });
+        this.lastScrollY = remaining;
+        this.updateScrollOffset();
+        this.persistProgress();
       }
-      this.advancing=false
-    },25)
+      this.advancing = false;
+    }, 25);
+  }
+
+  private retreatScroll(): void {
+    if (this.advancing || this.pendingScrollToBottom || Date.now() < this.scrollRetreatCooldownUntil ||
+      this.page !== 'reader' || this.readerReadMode !== 1 || this.showCatalog || this.showSettings ||
+      this.noteEditorVisible || this.readerSelectionStart >= 0 || this.chapterIndex <= 0) {
+      return;
+    }
+    this.advancing = true;
+    this.pendingScrollToBottom = true;
+    this.scrollPullTracking = false;
+    this.scrollRetreatCooldownUntil = Date.now() + 450;
+    this.nextBoundary = 0;
+    this.changeChapter(this.chapterIndex - 1);
+    const id = this.currentBookId;
+    const targetChapter = this.chapterIndex;
+    setTimeout((): void => {
+      if (this.pendingScrollToBottom && this.page === 'reader' && this.readerReadMode === 1 &&
+        this.currentBookId === id && this.chapterIndex === targetChapter) {
+        this.finishRetreatScroll();
+      } else if (this.pendingScrollToBottom) {
+        this.pendingScrollToBottom = false;
+        this.advancing = false;
+      }
+    }, 220);
+  }
+
+  private finishRetreatScroll(): void {
+    if (!this.pendingScrollToBottom) {
+      return;
+    }
+    this.pendingScrollToBottom = false;
+    const targetY = ScrollChapterLogic.retreatTargetOffset(this.nextBoundary, this.readerViewportHeight);
+    this.readerScroller.scrollTo({ xOffset: 0, yOffset: targetY });
+    this.lastScrollY = targetY;
+    this.updateScrollOffset();
+    this.persistProgress();
+    setTimeout((): void => {
+      this.advancing = false;
+    }, 120);
+  }
+
+  private handleScrollTouch(event: TouchEvent): void {
+    if (this.page !== 'reader' || this.readerReadMode !== 1 || this.chapterIndex <= 0 ||
+      this.showCatalog || this.showSettings || this.noteEditorVisible || this.readerSelectionStart >= 0) {
+      this.scrollPullTracking = false;
+      return;
+    }
+    if (event.touches.length === 0) {
+      return;
+    }
+    const y = event.touches[0].y;
+    if (event.type === TouchType.Down) {
+      const currentY = this.readerScroller.currentOffset()?.yOffset ?? 0;
+      this.scrollPullStartOffset = currentY;
+      this.scrollPullStartY = y;
+      this.scrollPullTracking = currentY <= 2;
+    } else if (event.type === TouchType.Move && this.scrollPullTracking) {
+      const pullDistance = y - this.scrollPullStartY;
+      if (ScrollChapterLogic.shouldRetreatByPull(this.scrollPullStartOffset, pullDistance, this.chapterIndex)) {
+        this.scrollPullTracking = false;
+        this.retreatScroll();
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.scrollPullTracking = false;
+    }
   }
 
   private changeChapter(index: number): void {
@@ -3994,13 +4074,26 @@ struct Index {
         } else if (this.readerReadMode === 1) {
           Scroll(this.readerScroller) {
           Column() {
+            if (this.chapterIndex > 0) {
+              Row() {
+                Text(`↑ 下拉或点此返回上一章 · ${this.chapters[this.chapterIndex - 1].title}`)
+                  .fontSize(13)
+                  .fontColor(AppTheme.readerSecondaryTextColor(this.readerThemeMode, this.systemDarkMode))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .width('100%')
+              .justifyContent(FlexAlign.Center)
+              .padding({ top: this.readerSafeTop(), bottom: 10 })
+              .onClick((): void => this.retreatScroll())
+            }
             Text(this.currentChapter().title)
               .fontSize(this.readerTextSize + 5)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.readerTextColor())
               .textAlign(TextAlign.Center)
               .width('100%')
-              .margin({ top: this.readerSafeTop(), bottom: 32 })
+              .margin({ top: this.chapterIndex > 0 ? 12 : this.readerSafeTop(), bottom: 32 })
               .onClick(() => this.toggleReaderControls())
 
             ForEach(this.paragraphs(), (paragraph: string, index: number) => {
@@ -4060,7 +4153,12 @@ struct Index {
                     .lineHeight(this.readerTextSize*this.readerLineHeight).width('100%').margin({bottom:15})
                 },(p:string,i:number)=>String(this.chapterIndex+1)+'-'+i+'-'+p.length)
               }.width('100%').constraintSize({minHeight:this.readerViewportHeight+80}).justifyContent(FlexAlign.Start)
-                .onAreaChange((_,area)=>{this.nextBoundary=Number(area.position.y)})
+                .onAreaChange((_,area)=>{
+                  this.nextBoundary = Number(area.position.y);
+                  if (this.pendingScrollToBottom && this.nextBoundary > 0) {
+                    this.finishRetreatScroll();
+                  }
+                })
                 .onClick(()=>this.changeChapter(this.chapterIndex+1))
             } else {
             Row() {
@@ -4085,7 +4183,19 @@ struct Index {
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
-        .onDidScroll(()=>{this.updateScrollOffset();this.advanceScroll()})
+        .edgeEffect(EdgeEffect.Spring)
+        .onTouch((event: TouchEvent): void => this.handleScrollTouch(event))
+        .onDidScroll((_xOffset: number, yOffset: number): void => {
+          const currentY = this.readerScroller.currentOffset()?.yOffset ?? 0;
+          const deltaY = yOffset !== 0 ? yOffset : (currentY - this.lastScrollY);
+          this.lastScrollY = currentY;
+          this.updateScrollOffset();
+          if (ScrollChapterLogic.shouldRetreatByOverscroll(currentY, this.chapterIndex)) {
+            this.retreatScroll();
+          } else {
+            this.advanceScroll(deltaY);
+          }
+        })
         .onScrollStop(() => {
           this.updateScrollOffset();
           this.persistProgress();
