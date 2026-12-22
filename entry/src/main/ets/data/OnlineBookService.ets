@@ -1255,7 +1255,8 @@ export class OnlineBookService {
         lastError = error instanceof Error ? error.message : String(error);
         if (lastError.indexOf('已锁定') >= 0 || lastError.indexOf('未知字符') >= 0 ||
           lastError.indexOf('不同章节') >= 0 || lastError.indexOf('登录状态') >= 0 ||
-          lastError.indexOf('已全局停用') >= 0) {
+          lastError.indexOf('已全局停用') >= 0 || lastError.indexOf('未授权访问') >= 0 ||
+          lastError.indexOf('安全验证') >= 0) {
           throw new Error(lastError);
         }
       }
@@ -1266,14 +1267,16 @@ export class OnlineBookService {
   private async requestRawText(url: string, source: OnlineSource, token: OnlineDownloadCancelToken,
     session?: FanqieWebSession, userAgent: string = FanqieWeb.DESKTOP_UA,
     searching: boolean = false): Promise<string> {
-    const retries = searching ? Math.min(1, source.crawl.maxRetries) : source.crawl.maxRetries;
+    const retries = session !== undefined ? 0 : (searching ? Math.min(1, source.crawl.maxRetries) : source.crawl.maxRetries);
     const timeoutMillis = Math.max(1, searching ?
       Math.min(source.crawl.timeoutMillis, this.searchOptions.requestTimeoutMillis) : source.crawl.timeoutMillis);
     for (let attempt = 0; ; attempt++) {
-      await this.waitForSource(source, searching, token);
+      await this.waitForSource(source, searching, token, session !== undefined);
       const header: Record<string, string> = {
         'User-Agent': userAgent,
-        'Accept': 'text/html,application/xhtml+xml,application/json'
+        'Accept': 'text/html,application/xhtml+xml,application/json',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Referer': source.baseUrl.replace(/\/+$/, '')
       };
       if (session !== undefined) {
         header['Cookie'] = FanqieWeb.cookieHeader(session, source.id, url);
@@ -1284,6 +1287,7 @@ export class OnlineBookService {
         header: header,
         maxRedirects: session !== undefined || url.startsWith('https://fanqienovel.com/') ? 0 : 5,
         usingCache: false,
+        maxLimit: 8 * 1024 * 1024,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: timeoutMillis,
         readTimeout: timeoutMillis
@@ -1295,7 +1299,12 @@ export class OnlineBookService {
           OnlineBookService.backoffUntil.set(source.id, Date.now() + Math.min(120000, 1000 * Math.pow(2, attempt)));
           throw new OnlineHttpError(`HTTP ${response.responseCode}`, true);
         }
-        if (response.responseCode < 200 || response.responseCode >= 400) {
+        if (session !== undefined &&
+          ((response.responseCode >= 300 && response.responseCode < 400) ||
+            response.responseCode === 401 || response.responseCode === 403)) {
+          throw new OnlineHttpError(`番茄网页未授权访问（HTTP ${response.responseCode}），请在应用内重新登录并刷新目录`, false);
+        }
+        if (response.responseCode < 200 || response.responseCode >= 300) {
           throw new OnlineHttpError(`HTTP ${response.responseCode}`, false);
         }
         if (typeof response.result === 'string') {
@@ -1460,18 +1469,21 @@ export class OnlineBookService {
   }
 
   private async waitForSource(source: OnlineSource, searching: boolean,
-    token: OnlineDownloadCancelToken): Promise<void> {
+    token: OnlineDownloadCancelToken, authenticatedFanqie: boolean = false): Promise<void> {
     token.throwIfCancelled();
     const minimum = Math.max(0, searching ? Math.max(source.search.minIntervalMillis,
       source.crawl.minIntervalMillis) : source.crawl.minIntervalMillis);
     const maximum = Math.max(minimum, source.crawl.maxIntervalMillis);
-    const interval = minimum + Math.floor(Math.random() * (maximum - minimum + 1));
+    let interval = minimum + Math.floor(Math.random() * (maximum - minimum + 1));
+    if (authenticatedFanqie) {
+      interval = Math.max(1000, interval);
+    }
     const now = Date.now();
-    const key = `${source.id}:${searching ? 'search' : 'crawl'}`;
+    const key = authenticatedFanqie ? 'fanqie:web' : `${source.id}:${searching ? 'search' : 'crawl'}`;
     const reservedAt = Math.max(now, OnlineBookService.nextRequestAt.get(key) ?? 0,
       OnlineBookService.backoffUntil.get(source.id) ?? 0);
     OnlineBookService.nextRequestAt.set(key, reservedAt +
-      Math.ceil(interval / (searching ? 1 : source.crawl.concurrency)));
+      (authenticatedFanqie ? interval : Math.ceil(interval / (searching ? 1 : source.crawl.concurrency))));
     const remaining = reservedAt - now;
     if (remaining > 0) {
       await this.delay(remaining, token);

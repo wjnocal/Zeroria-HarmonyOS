@@ -244,8 +244,14 @@ export struct BrowserPane {
           .domStorageAccess(true)
           .databaseAccess(true)
           .mixedMode(MixedMode.Compatible)
-          .userAgent(this.loginMode ? FanqieWeb.DESKTOP_UA :
-            'Mozilla/5.0 (Linux; HarmonyOS; Mobile) AppleWebKit/537.36 Chrome/114.0 Mobile Safari/537.36 NovelReader/OnlineBrowser')
+          .onControllerAttached((): void => {
+            try {
+              this.controller.setCustomUserAgent(this.loginMode ? FanqieWeb.DESKTOP_UA :
+                'Mozilla/5.0 (Linux; HarmonyOS; Mobile) AppleWebKit/537.36 Chrome/114.0 Mobile Safari/537.36 NovelReader/OnlineBrowser');
+            } catch (_) {
+              // Ignore if WebView controller is not ready.
+            }
+          })
           .onPageBegin((event: OnPageBeginEvent): void => {
             this.currentUrl = event.url;
             this.address = event.url;

@@ -381,8 +381,29 @@ async function test(name, action) {
         if (req.header.Cookie) {
           assert.equal(FanqieWeb.isAllowedEndpoint(req.target), true);
           assert.equal(req.maxRedirects, 0);
+          assert.equal(req.header.Referer, 'https://fanqienovel.com');
+          assert.match(req.header['Accept-Language'], /zh-CN/);
         }
       }
+
+      // Relaxed JS undefined literal inside __INITIAL_STATE__ & captcha detection
+      const undefHtml = `<script>window.__INITIAL_STATE__={"user":{"extra":undefined},"reader":{"chapterData":{"itemId":"${ch2}","bookId":"${bookId}","title":"第一回","content":"<p>正常正文测试内容</p>","chapterWordNumber":8,"isChapterLock":false,"needPay":0,"isPreview":false,"isTrial":false}}};</script>`;
+      assert.equal(FanqieNative.parseChapterHtml(undefHtml, `https://fanqienovel.com/reader/${ch2}`, bookId, '第一回', true), '正常正文测试内容');
+      assert.throws(
+        () => FanqieNative.parseChapterHtml('<html><title>安全验证</title><script>window.TTGCaptcha={}</script></html>', `https://fanqienovel.com/reader/${ch2}`, bookId, '第一回', true),
+        /安全验证/
+      );
+
+      // Authenticated 302 redirect on directory/chapter must fail immediately with unauthorized message rather than empty HTML
+      const pageState = { page: { bookId, bookName: '西游记', author: '吴承恩', abstract: '名著', chapterTotal: 3 } };
+      service.requestResponse = async (_, target) => {
+        if (target === `https://fanqienovel.com/page/${bookId}`) {
+          return { responseCode: 200, header: {}, result: new TextEncoder().encode(`<script>window.__INITIAL_STATE__=${JSON.stringify(pageState)};</script>`).buffer };
+        }
+        return { responseCode: 302, header: { location: 'https://fanqienovel.com/login' }, result: new ArrayBuffer(0) };
+      };
+      OnlineBookService.nextRequestAt.clear();
+      await rejected(() => service.previewDetail(byId, new OnlineDownloadCancelToken()), /未授权访问（HTTP 302）/);
 
       // OnlineChapterCache stats & clear
       const cache = new OnlineChapterCache(context);

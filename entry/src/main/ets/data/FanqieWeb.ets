@@ -89,7 +89,7 @@ export class FanqieWeb {
     if (FanqieWeb.customCookieProvider !== undefined) {
       return FanqieWeb.customCookieProvider(url);
     }
-    return webview.WebCookieManager.fetchCookieSync(url);
+    return webview.WebCookieManager.fetchCookieSync(url, false);
   }
 
   static async flushCookies(): Promise<void> {

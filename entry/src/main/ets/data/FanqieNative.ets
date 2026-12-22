@@ -221,6 +221,7 @@ export class FanqieNative {
   static extractInitialState(html: string): FanqieInitialState {
     const scriptRegex = /<script(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi;
     let match: RegExpExecArray | null = scriptRegex.exec(html);
+    let lastParseError = '';
     while (match !== null) {
       const js = match[1];
       const marker = /window\.__INITIAL_STATE__\s*=\s*/.exec(js);
@@ -228,15 +229,76 @@ export class FanqieNative {
         const jsonSlice = FanqieNative.extractBalancedObject(js, marker.index + marker[0].length);
         if (jsonSlice.length > 0) {
           try {
-            return JSON.parse(jsonSlice) as FanqieInitialState;
-          } catch (_) {
-            // Try next inline script tag if this one was not valid JSON.
+            return FanqieNative.parseRelaxedJson(jsonSlice);
+          } catch (error) {
+            lastParseError = error instanceof Error ? error.message : String(error);
           }
         }
       }
       match = scriptRegex.exec(html);
     }
+    // Fallback: scan full HTML in case the inline script contained a literal </script> or unusual tag attributes.
+    const rawMarker = /window\.__INITIAL_STATE__\s*=\s*/.exec(html);
+    if (rawMarker !== null) {
+      const jsonSlice = FanqieNative.extractBalancedObject(html, rawMarker.index + rawMarker[0].length);
+      if (jsonSlice.length > 0) {
+        try {
+          return FanqieNative.parseRelaxedJson(jsonSlice);
+        } catch (error) {
+          lastParseError = error instanceof Error ? error.message : String(error);
+        }
+      }
+    }
+    if (lastParseError.length > 0) {
+      throw new Error(`番茄状态数据解析失败（${lastParseError}）`);
+    }
     throw new Error('番茄网页没有返回作品数据，请稍后重试');
+  }
+
+  /** Allow JS-emitted undefined literals (accepted by Android JSONTokener) while staying pure JSON parsing. */
+  private static parseRelaxedJson(jsonSlice: string): FanqieInitialState {
+    try {
+      return JSON.parse(jsonSlice) as FanqieInitialState;
+    } catch (_) {
+      const sanitized = FanqieNative.replaceJsUndefinedOutsideStrings(jsonSlice);
+      return JSON.parse(sanitized) as FanqieInitialState;
+    }
+  }
+
+  private static replaceJsUndefinedOutsideStrings(source: string): string {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source.charAt(i);
+      if (inString) {
+        out += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+        continue;
+      }
+      if (ch === 'u' && source.startsWith('undefined', i)) {
+        const prev = i > 0 ? source.charAt(i - 1) : '';
+        const next = i + 9 < source.length ? source.charAt(i + 9) : '';
+        if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next)) {
+          out += 'null';
+          i += 8;
+          continue;
+        }
+      }
+      out += ch;
+    }
+    return out;
   }
 
   private static extractBalancedObject(source: string, startOffset: number): string {
@@ -430,15 +492,27 @@ export class FanqieNative {
 
   static parseChapterHtml(html: string, expectedUrl: string, expectedBookId: string,
     expectedTitle: string, hasSession: boolean): string {
-    let chapter: FanqieChapterData | undefined;
-    try {
-      const state = FanqieNative.extractInitialState(html);
-      chapter = state.reader?.chapterData;
-    } catch (_) {
-      throw new Error('番茄未返回有效章节，请在官网确认阅读权限后重试');
+    if (html.trim().length === 0) {
+      throw new Error('番茄返回空页面，请检查网络或重新登录');
     }
+    if (/(?:verifycenter|TTGCaptcha|byted_acrawler|安全验证|请完成验证|captcha_verify)/i.test(html) &&
+      !FanqieNative.hasInitialState(html)) {
+      throw new Error('番茄触发网页安全验证，请先在内置浏览器打开番茄官网通过验证后重试');
+    }
+    let state: FanqieInitialState;
+    try {
+      state = FanqieNative.extractInitialState(html);
+    } catch (error) {
+      const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+      const pageTitle = titleMatch !== null ? SimpleHtml.cleanText(titleMatch[1]).slice(0, 32) : '';
+      const reason = error instanceof Error && error.message.indexOf('状态数据解析失败') >= 0 ?
+        error.message : (pageTitle.length > 0 ? `页面标题：${pageTitle}` : '页面无初始章节数据');
+      throw new Error(`番茄未返回有效章节（${reason}），请在官网确认阅读权限后重试`);
+    }
+    const chapter = state.reader?.chapterData;
     if (chapter === undefined) {
-      throw new Error('番茄未返回有效章节，请在官网确认阅读权限后重试');
+      const readerKeys = state.reader !== undefined ? Object.keys(state.reader).slice(0, 6).join(',') : '无reader';
+      throw new Error(`番茄未返回有效章节（${readerKeys}），请在官网确认阅读权限后重试`);
     }
     const itemId = chapter.itemId ?? '';
     const bookId = chapter.bookId ?? '';
