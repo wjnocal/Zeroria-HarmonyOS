@@ -87,11 +87,11 @@ export class BackupService {
     if (uris.length === 0) {
       throw new Error('未选择保存位置');
     }
-    StorageIO.using<void>(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC, (file: fs.File): void => {
+    await StorageIO.usingAsync<void>(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC, async (file: fs.File): Promise<void> => {
       try {
         const payload = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
-        if (fs.writeSync(file.fd,payload) !== bytes.length) throw new Error('备份写入不完整，请检查可用空间');
-        fs.fsyncSync(file.fd);
+        if ((await fs.write(file.fd,payload)) !== bytes.length) throw new Error('备份写入不完整，请检查可用空间');
+        await fs.fsync(file.fd);
       } catch (e) {
         throw StorageIO.failure('备份保存失败，请检查存储空间后重试',e as Error);
       }

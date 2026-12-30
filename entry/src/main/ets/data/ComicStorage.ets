@@ -68,10 +68,10 @@ export class ComicStorage {
     const temp = file + '.' + LibraryStore.unique('temporary');
     try {
       const mode = fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC;
-      StorageIO.using<void>(temp, mode, (f: fs.File): void => {
+      await StorageIO.usingAsync<void>(temp, mode, async (f: fs.File): Promise<void> => {
         const b = data.buffer.slice(data.byteOffset,data.byteOffset+data.length);
-        if (fs.writeSync(f.fd,b) !== data.length) throw new Error('图片保存不完整');
-        fs.fsyncSync(f.fd);
+        if ((await fs.write(f.fd,b)) !== data.length) throw new Error('图片保存不完整');
+        await fs.fsync(f.fd);
       });
       await ComicArchive.dimensions(temp);
       fs.renameSync(temp,file);
